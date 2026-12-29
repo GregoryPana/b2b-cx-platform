@@ -24,6 +24,7 @@ from ..core.database import get_db
 from ..core.auth.dependencies import get_current_user, require_roles, B2B_ROLES
 from ..core.answer_validity import require_valid_completion, require_visit_state, b2b_question_applicability_sql
 from ..core.models import User
+from ..core.report_html import escape_report_text
 from ..core.traffic_light import get_b2b_metric_grade
 from ..core.analytics_scope import (
     AnalyticsSchemaError,
@@ -1841,11 +1842,11 @@ def build_report_payload(
     }
 
 
-def _linked_question_label(item: dict, *, escape: bool = True) -> str:
+def _linked_question_label(item: dict) -> str:
     """Build a 'Q{number}: {full question text}' reference for an action point.
 
     Falls back gracefully when only the number or only the text is available.
-    HTML-escapes by default so question text containing & or < renders safely.
+    Expects payload text already escaped by ``escape_report_text``.
     """
     q_num = item.get("question_number")
     q_text = item.get("question_text") or ""
@@ -1857,7 +1858,7 @@ def _linked_question_label(item: dict, *, escape: bool = True) -> str:
         label = q_text
     else:
         label = "--"
-    return html_lib.escape(label) if escape else label
+    return label
 
 
 def _answer_display_for_action(item: dict) -> str:
@@ -1866,11 +1867,13 @@ def _answer_display_for_action(item: dict) -> str:
     if score is not None:
         return f"{score}/5"
     if answer:
-        return html_lib.escape(str(answer))
+        return str(answer)
     return "--"
 
 
 def render_report_html(payload: dict, generated_by: str) -> str:
+    payload = escape_report_text(payload)
+    generated_by = html_lib.escape(str(generated_by))
     summary = payload.get("summary", {})
     filters = payload.get("filters", {})
     report_type = str(filters.get("report_type") or "lifetime")
@@ -1919,7 +1922,7 @@ def render_report_html(payload: dict, generated_by: str) -> str:
         _ap_cw_logo = '<svg width="44" height="44" viewBox="0 0 44 44" xmlns="http://www.w3.org/2000/svg"><circle cx="22" cy="22" r="20" fill="#0056A1"/><text x="22" y="16" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700" font-family="sans-serif">CW</text><text x="22" y="30" text-anchor="middle" fill="#ffffff" font-size="7" font-weight="500" font-family="sans-serif">SCX</text></svg>'
 
         def _timeline_color(tf: str | None) -> str:
-            t = (tf or "").strip()
+            t = html_lib.unescape(tf or "").strip()
             if t == "<1 month":
                 return "rgba(239,68,68,0.08)"
             if t == "<3 months":
@@ -2366,7 +2369,7 @@ def render_report_html(payload: dict, generated_by: str) -> str:
         cw_logo = _svg_logo
 
     def _safe(value) -> str:
-        return html_lib.escape(str(value if value not in (None, "") else "--"))
+        return str(value if value not in (None, "") else "--")
 
     context_business = selected_visit_info.get("business_name") or (business_rows[0].get("business_name") if len(business_rows) == 1 else "All businesses")
     context_survey_date = selected_visit_info.get("visit_date") or filters.get("report_date") or filters.get("date_from") or "All dates"
@@ -2817,7 +2820,7 @@ def email_report(
 
     intro_text = request.message or "Please find the latest survey and analytics report below."
     text_part = MIMEText(f"{intro_text}\n\nThis email contains an HTML report. If you cannot view it, please open in an HTML-enabled email client.", "plain")
-    html_part = MIMEText(f"<p>{intro_text}</p>{report_html}", "html")
+    html_part = MIMEText(f"<p>{html_lib.escape(intro_text)}</p>{report_html}", "html")
     message.attach(text_part)
     message.attach(html_part)
 

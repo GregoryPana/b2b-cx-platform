@@ -4132,7 +4132,7 @@ const platformAbortRef = useRef(null);
                   <p className="text-xs text-muted-foreground">Scoring Range: {installReportPreview.scoring_range || "1-5"}</p>
                   {installReportPreviewHtml ? (
                     <div className="rounded-md border">
-                      <iframe title="Report Preview" srcDoc={installReportPreviewHtml} className="h-[720px] w-full rounded-md bg-white" />
+                      <iframe title="Report Preview" sandbox="" srcDoc={installReportPreviewHtml} className="h-[720px] w-full rounded-md bg-white" />
                     </div>
                   ) : null}
                 </div>
@@ -4451,7 +4451,7 @@ const platformAbortRef = useRef(null);
                     <p className="text-xs text-muted-foreground">{isMysteryShopperPlatform ? "Includes Mystery Shopper KPI summaries, visit scope details, and survey-level answers in a shareable report format." : "Includes executive metrics (NPS, CSAT, Relationship, Competitor Exposure), selected-vs-overall comparison, and yes/no analytics in a visual report format."}</p>
                     {reportPreviewHtml ? (
                       <div className="rounded-md border">
-                        <iframe title="Report Preview" srcDoc={reportPreviewHtml} className="h-[720px] w-full rounded-md bg-white" />
+                        <iframe title="Report Preview" sandbox="" srcDoc={reportPreviewHtml} className="h-[720px] w-full rounded-md bg-white" />
                       </div>
                     ) : null}
                   </div>
