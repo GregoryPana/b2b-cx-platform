@@ -1,5 +1,12 @@
 # Hermes Pending Updates
 
+## 2026-12-29 - Installation report redesign
+- branch/commit: feature/installation-report-redesign, on top of feature/b2b-report-redesign; awaiting owner review of samples; not deployed.
+- change: Installation Lifetime, Date Range and Single Assessment reports rebuilt to the Mystery Shopper report standard; the title and dates now match the period; work order, comparison with all installations, low checks and a monthly chart added.
+- files: backend/app/api/installation_report.py (new), installation_surveys.py (payload; renderer moved out), tests, docs/audits/report-readability-2026-12.md.
+- behaviour/data changes: export JSON gains `all_time`, `summary.good_surveys`, `summary.low_surveys` and `category` on `question_averages`, nothing renamed or removed; an unknown survey returns 404 instead of the lifetime report.
+- verification: backend suites pass except the CRLF-only failure; 31 new tests fail on the previous code; PDFs reviewed with synthetic data. Not run against a real backend or email client.
+
 ## 2026-12-29 - B2B report redesign
 - branch/commit: feature/b2b-report-redesign, on top of fix/report-free-text-rendering (#100); awaiting owner review of samples; not deployed.
 - change: B2B Lifetime, Date Range, Single Visit and Action Points reports rebuilt to the Mystery Shopper report standard; wrong figures corrected (list in the audit doc, A1-A12).
