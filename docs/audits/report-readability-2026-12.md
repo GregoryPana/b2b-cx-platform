@@ -1,0 +1,141 @@
+# B2B and Installation report assessment (December 2026)
+
+Workstream record per `docs/operations/WORK_TRACKING.md`. Compares both report sets with the Mystery Shopper reports accepted by the owner on 2026-12-29 (#99).
+
+## Goal and scope
+
+Make the B2B and Installation reports easier to understand: clear copy, clean layout, useful graphics, and the right information for each report type. Covers the preview, HTML, PDF and email versions, which share one renderer per platform.
+
+Method: every report type rendered to PDF from synthetic data (16 B2B visits, 30 installations) and read page by page, together with the renderer code. No production data was used.
+
+## The standard to follow (from Mystery Shopper)
+
+1. **Lead with the answer.** Headline scores first, then what stands out. Reference tables last.
+2. **One question per section**, with a plain title and one sentence saying what the reader is looking at.
+3. **Show each fact once.** A bar with its exact value and count, not a chart plus a table of the same numbers.
+4. **One colour key, one line.** The same words and limits everywhere in the report.
+5. **Every score says what it is out of**, and how many answers it rests on.
+6. **Fit the report type.** A single survey is compared with the average and lists what to follow up. It does not show portfolio statistics.
+7. **Method notes at the end.** No calculation text between the headline and the findings.
+8. **Pages break cleanly.** Cards, rows and headings stay whole, and table headers repeat.
+
+## Findings: wrong or misleading information
+
+| ID | Report | Finding | Fix |
+| -- | ------ | ------- | --- |
+| A1 | B2B, all types | Answers beside action points always print "/5", but the questions are scored out of 10. The sample shows "7/5" and "10/5". | Print the question's own maximum |
+| A2 | B2B Date Range | Every Yes/No question shows "Overall: Yes 0.0%". The overall figure is never loaded for this report, and the gap prints as zero. | Load the all-time figures |
+| A3 | B2B Date Range, Single Survey | "Overall" columns are always "--" for the same reason. The Date Range comparison table has an empty column. | Load the all-time figures |
+| A4 | Installation Date Range | Titled "Lifetime Analytics Report", and the chosen dates appear nowhere. | Title and dates follow the report type |
+| A5 | B2B, all types | "Yes" is always green, including "Do you have products from other providers?", where Yes is the unwanted answer. | Colour by what the answer means; neutral where neither is better |
+| A6 | B2B | The footer says most questions use a 1-10 scale. They use 0-10. "Visits per Business" says it compares response volume, but it counts visits. | Correct the copy |
+| A7 | B2B | Daily, business and visit averages include Draft and Pending visits, while the headline scores use Approved visits only. The report does not say so. | Approved only for scores; label the visit list |
+| A8 | Both | Colour words and limits disagree within one report. B2B explains Excellent/Good/Needs Attention/Poor, then labels cards Healthy/Watch/Needs attention with different limits. Installation explains Excellent/Satisfactory/Poor, then prints Pass/Watch/Fail, and its key has no band for averages such as 2.9 or 3.5. | One key: Good, Needs attention, Priority area |
+
+Found while building the B2B reports:
+
+| ID | Report | Finding | Fix |
+| -- | ------ | ------- | --- |
+| A9 | B2B | "Are issues resolved on time?" was missing from the Yes/No section. The report chose questions by a fixed list of numbers, and that question is now number 10, not 9. | Every Yes/No question is shown |
+| A10 | B2B Action Points | Choosing a status (Outstanding, In Progress, Completed) failed with a server error, because the status was also used as a visit ID. | The status only filters the actions |
+| A11 | B2B | With no approved answers in the period, CSAT, Relationship Score and use of other providers were reported as 0 instead of no data. | Shown as "—" |
+| A12 | B2B | Business and day averages were weighted by the number of answers, including written ones. | Plain average of the ratings |
+
+## Findings: layout and copy
+
+| ID | Report | Finding |
+| -- | ------ | ------- |
+| B1 | B2B Lifetime | 9 pages for 16 visits. Action points take about two pages before any score analysis. |
+| B2 | B2B | The action table has 11 narrow columns, so the action itself wraps to one or two words a line. |
+| B3 | B2B | Category scores appear three times (table, bars, question cards). Daily Analytics, Business Analytics and Visit-Level Results largely repeat each other. |
+| B4 | B2B Lifetime, Date Range | "Team Members" and "Account Executive" cards are always "--". |
+| B5 | B2B Single Survey | The customer's answers start on page 4 of 7. Business, date and account executive are printed twice. |
+| B6 | B2B Single Survey | Answers sit in side-by-side cards with four cramped columns, which leaves large blank areas. Yes/No answers print as "Y" and "N" with no colour. |
+| B7 | B2B | Internal wording: "Selected Scope KPIs", "Delta", "Prompt", "Competitive Exposure" with no explanation next to it. |
+| B8 | B2B | Relationship Score has no unit. It is out of 100. |
+| C1 | Installation Lifetime | Customer type and worker type averages appear as cards and again as tables. Categories appear as a table and again as bars. |
+| C2 | Installation Lifetime | The monthly trend is a table, so the direction is hard to see. |
+| C3 | Installation Lifetime | Nothing says what to act on. In the sample, one contractor and the safety check are in the red band and are easy to miss. |
+| C4 | Installation Single | No work order number, although it is recorded. No comparison with the average. Low scores are not pulled out. Action points come last. |
+| C5 | Installation | The "Range" column repeats "1-5" on every row. Long category names are cut off in the bars. |
+| D1 | Both | Headings separate from their tables across pages, rows split, and table headers do not repeat. |
+| D2 | Both | Three platforms, three visual styles. |
+
+## Proposed layouts
+
+**B2B Lifetime and Date Range** (target: about 5 pages for the same data)
+1. Headline scores: NPS, CSAT, Relationship Score, use of competitors, each with one plain sentence. Visits and businesses covered.
+2. What stands out: highest and lowest rated questions.
+3. How customers answered: NPS and CSAT split, each as one stacked bar with counts.
+4. Score by category, once, as bars. Date Range adds the all-time average.
+5. Accounts to watch: businesses ranked by average, lowest first, with visits and last visit date.
+6. Yes/No answers, coloured by meaning.
+7. Open action points: action, business, owner, due, with the linked question underneath. Completed ones as a count.
+8. All visits, including pending ones. Daily Analytics is dropped.
+9. How the scores are worked out.
+
+**B2B Single Survey** (target: 4 pages)
+1. Survey at a glance: business, date, account executive, team, headline ratings.
+2. How this account compares with all approved visits.
+3. Points to follow up: low scores and unwanted answers with comments, then action points.
+4. What the customer told us: needs, unresolved issues, competitor products, expansion plans.
+5. All answers, full width, by category.
+
+**B2B Action Points**
+Summary line (open, completed, due within a month), then grouped by business with fewer columns.
+
+**Installation Lifetime and Date Range** (target: 3 pages)
+1. Headline scores: installations assessed, overall average, share scoring 4 or above.
+2. What stands out: highest and lowest rated checks.
+3. Score by category, once.
+4. Who did the work: field team and contractor, then each contractor, with counts.
+5. Customer type: B2B and B2C.
+6. Monthly trend as a chart, with the number of assessments.
+
+**Installation Single Assessment** (target: 2 pages)
+1. Job at a glance: customer, location, date, work order, assessor, team, overall score.
+2. Points to follow up: checks scored 1 or 2, then the action points.
+3. Every check beside the average for all installations.
+
+## Steps
+
+| Step | Contents | Status |
+| ---- | -------- | ------ |
+| 1 | Shared report building blocks (`backend/app/core/report_layout.py`) taken from the Mystery Shopper report | Built with step 2; Mystery output unchanged |
+| 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Built, awaiting owner review of the samples |
+| 3 | Installation reports: A4, A8, C1-C5 | Planned |
+
+## Decisions
+
+Owner, 2026-12-29 (approved as proposed):
+
+1. One set of colour words for all reports: Good, Needs attention, Priority area. Limits for the headline scores stay as they are.
+2. B2B ratings use the Mystery Shopper limits: 8 and above good, 6 to 7.9 needs attention, below 6 priority.
+3. Scores in B2B tables count Approved visits only.
+4. Daily Analytics is dropped from the B2B report.
+
+Agent:
+
+- "What Stands Out" is a short list (best and worst question, most common concern, lowest rated business, open actions) instead of a top and bottom three. B2B has only six rated questions, so a top and bottom three would list all of them.
+- Category and question scores are one section. Two of the three rated categories hold a single question, so separate sections would repeat the same figure.
+- The all-time comparison also appears when a Lifetime report is filtered to one business.
+- A figure is coloured by its printed value, so 5.96, printed as 6.0, is not marked as below 6.
+- The red and amber shading of action timeframes is gone, because it clashed with the colour key. Actions are listed shortest timeframe first.
+- Question wording is printed as stored, including stray punctuation such as "Services?.".
+- The dashboard screens still say Healthy and Watch. Only the reports were in scope.
+
+## Assumptions
+
+- Verified by rendering: A1-A8, B1-B6, C1-C5, D1.
+- Not verified: how often each case occurs in production data, and rendering in email clients.
+- The page targets are estimates until the layouts are built.
+
+## Verification
+
+B2B (step 2):
+
+- Mystery Shopper report HTML (lifetime, single visit, empty) is identical before and after moving to the shared building blocks.
+- Backend suites on disposable PostgreSQL: all pass except `test_checksums_match_files`, the known CRLF failure on Windows checkouts.
+- New tests: 9 payload tests and 21 layout tests fail on the previous code and pass now. Three older tests that pinned the previous layout were updated.
+- PDFs rendered with synthetic data and read page by page. Pages for the same amount of data: Lifetime 9 to 6, Date Range 8 to 5, Single Survey 7 to 6, Action Points 3 to 3. Lifetime and Single Survey are longer than the targets above.
+- Not run: production data, a real backend, email clients.

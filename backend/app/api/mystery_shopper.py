@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from ..core.answer_validity import require_valid_completion, require_visit_state, answer_is_valid
 from ..core.auth.dependencies import require_roles, get_current_user
+from ..core import report_layout as layout
 from ..core.auth.entra import AuthUser
 from ..core.database import get_db
 from .visits_dashboard import resolve_actor_user_id
@@ -824,21 +825,8 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             return mystery_overall_experience_level(average)
         return "neutral"
 
-    _COLORS = {
-        "high":    ("d1fae5", "065f46", "6ee7b7"),
-        "mid":     ("fef3c7", "92400e", "fcd34d"),
-        "low":     ("fee2e2", "991b1b", "fca5a5"),
-        "neutral": ("f1f5f9", "475569", "cbd5e1"),
-    }
-    _BAR_COLORS = {"high": "10b981", "mid": "f59e0b", "low": "ef4444", "neutral": "64748b"}
-
     def _badge(text: str, level: str) -> str:
-        bg, fg, bd = _COLORS.get(level, _COLORS["neutral"])
-        return (
-            f'<span style="display:inline-block;padding:3px 10px;border-radius:4px;'
-            f'background:#{bg};color:#{fg};border:1px solid #{bd};'
-            f'font-weight:700;font-size:12px;white-space:nowrap">{_esc(text)}</span>'
-        )
+        return layout.badge(_esc(text), level)
 
     def _score_badge(score: Any, score_max: Any) -> str:
         if score is None:
@@ -867,15 +855,7 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
         level_map = {"Approved": "high", "Pending": "mid", "Needs Changes": "mid", "Rejected": "low", "Draft": "neutral"}
         return _badge(s or "—", level_map.get(s, "neutral"))
 
-    def _fmt(value: Any, decimals: int = 1) -> str:
-        if value is None or value == "":
-            return "—"
-        try:
-            formatted = f"{float(value):.{decimals}f}"
-            # Rounding can leave a negative zero (e.g. -0.4 at 0 dp); never render "-0".
-            return formatted[1:] if formatted.startswith("-") and float(formatted) == 0 else formatted
-        except Exception:
-            return _esc(value)
+    _fmt = layout.format_number
 
     def _disp_q_num(raw: Any) -> int:
         n = int(raw or 0)
@@ -887,45 +867,7 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             f'{_esc(item.get("question_text") or "—")}'
         )
 
-    def _section(title: str, sub: str, body: str) -> str:
-        return (
-            "<div class='section'>\n"
-            f"<div class='section-title'>{title}</div>\n"
-            f"<div class='section-sub'>{sub}</div>\n"
-            f"{body}</div>\n"
-        )
-
-    def _bar_row(label: str, percent: float, level: str, value: str, note: str) -> str:
-        """Label, horizontal bar and exact value. `label` must already be escaped."""
-        width = max(0.0, min(100.0, float(percent)))
-        return (
-            "<tr>"
-            f"<td class='bar-label'>{label}</td>"
-            "<td class='bar-cell'><div class='bar-track'>"
-            f"<div style='height:8px;border-radius:4px;width:{width:.1f}%;background:#{_BAR_COLORS[level]}'></div></div></td>"
-            f"<td class='bar-value'>{value}</td>"
-            f"<td class='bar-note'>{note}</td>"
-            "</tr>"
-        )
-
-    def _plural(count: int, noun: str) -> str:
-        return f"{count} {noun}{'' if count == 1 else 's'}"
-
-    # ── KPI cards ──────────────────────────────────────────────────────────
-    def _kpi_card(label: str, value_str: str, level: str, explanation: str) -> str:
-        bg_map = {"high": "#f0fdf4", "mid": "#fffbeb", "low": "#fef2f2", "neutral": "#f8fafc"}
-        bd_map = {"high": "#bbf7d0", "mid": "#fde68a", "low": "#fecaca", "neutral": "#e2e8f0"}
-        fg_map = {"high": "#14532d", "mid": "#78350f", "low": "#7f1d1d", "neutral": "#0f172a"}
-        bg = bg_map.get(level, "#f8fafc")
-        bd = bd_map.get(level, "#e2e8f0")
-        fg = fg_map.get(level, "#0f172a")
-        return (
-            f'<div style="border-radius:10px;border:1px solid {bd};padding:12px 14px;background:{bg};color:{fg}">'
-            f'<div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:6px;opacity:0.75">{label}</div>'
-            f'<div style="font-size:26px;font-weight:700;line-height:1">{value_str}</div>'
-            f'<div style="font-size:11px;margin-top:8px;opacity:0.8;line-height:1.4">{explanation}</div>'
-            f'</div>'
-        )
+    _section, _bar_row, _plural, _kpi_card = layout.section, layout.bar_row, layout.plural, layout.kpi_card
 
     nps_val = metrics.get("selected_nps")
     csat_val = metrics.get("selected_csat")
@@ -967,15 +909,7 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             _kpi_card("Service Quality Score", _fmt(sq_val, 2), mystery_quality_level(sq_val),
                       "Out of 5. Store, staff and service ratings."),
         ]
-    kpi_columns = len(kpi_cards)
-    legend_html = "".join(
-        f"<span class='legend-item'><span class='legend-dot' style='background:#{_BAR_COLORS[level]}'></span>{label}</span>"
-        for level, label in [("high", "Good"), ("mid", "Needs attention"), ("low", "Priority area")]
-    )
-    kpi_html = (
-        f"<div class='kpi-grid' style='grid-template-columns:repeat({kpi_columns},1fr)'>" + "".join(kpi_cards) + "</div>"
-        f"<div class='legend'>{legend_html}</div>"
-    )
+    kpi_html = layout.kpi_grid(kpi_cards) + layout.legend()
 
     CATEGORY_DESCRIPTIONS = {
         "External Environment & First Impression": "How the store looks from outside and first impressions when entering — signage, cleanliness, and welcoming atmosphere.",
@@ -1007,13 +941,7 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             ("Time to Complete Service", _text_answer("ms_service_completion_time")),
             ("Status", vi.get("status")),
         ]
-        meta_html = "<div class='meta-grid'>" + "".join(
-            f'<div style="padding:8px 12px;background:#f8fafc;border-radius:6px">'
-            f'<div style="font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;margin-bottom:2px">{label}</div>'
-            f'<div style="font-size:14px;font-weight:500;color:#0f172a">{_esc(val)}</div>'
-            f'</div>'
-            for label, val in meta_items if val
-        ) + "</div>"
+        meta_html = layout.fact_grid([(label, _esc(value) if value else "") for label, value in meta_items])
         not_scored = "" if vi.get("status") in (None, "Approved") else (
             " This visit is not Approved, so it has no scores yet.")
         sections.append(_section("Visit at a Glance", f"The main facts and headline scores for this visit.{not_scored}",
@@ -1022,22 +950,12 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
         # ── This visit vs all visits ───────────────────────────────────────
         comparison = insights.get("category_comparison") or []
         if comparison:
-            def _difference(row: dict[str, Any]) -> str:
-                if row["overall_average"] is None:
-                    return "—"
-                # Subtract the figures as printed, so the row always adds up for the reader.
-                value = round(float(_fmt(row["average"], 1)) - float(_fmt(row["overall_average"], 1)), 1)
-                if value == 0:
-                    return '<span style="color:#475569">Same</span>'
-                word, arrow, color = ("above", "▲", "065f46") if value > 0 else ("below", "▼", "991b1b")
-                return f'<span style="color:#{color};font-weight:600">{arrow} {abs(value):.1f} {word}</span>'
-
             comparison_rows = "".join(
                 "<tr>"
                 f"<td>{_esc(row['category'])}</td>"
                 f"<td class='num'>{_badge(_fmt(row['average'], 1) + ' / ' + str(row['score_max']), _mean_level(row['average'], row['score_min'], row['score_max']))}</td>"
                 f"<td class='num'>{_fmt(row['overall_average'], 1)} / {_esc(row['score_max'])}</td>"
-                f"<td class='num'>{_difference(row)}</td>"
+                f"<td class='num'>{layout.difference(row['average'], row['overall_average'])}</td>"
                 "</tr>"
                 for row in comparison
             )
@@ -1257,60 +1175,6 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             if visit_rows_html else "<p class='empty'>No visits found for the selected scope.</p>",
         ))
 
-    # ── CSS (plain string, no f-string so no brace escaping needed) ────────
-    css = """
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
-       background: #f1f5f9; padding: 24px; color: #0f172a; }
-.page { max-width: 1100px; margin: 0 auto; background: #fff;
-        border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
-.hdr { background: #0b1f3a; color: #fff; padding: 20px 32px; }
-.hdr h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
-.hdr p { font-size: 13px; opacity: 0.75; margin-top: 4px; }
-.section { padding: 18px 32px; border-bottom: 1px solid #e2e8f0; }
-.section:last-child { border-bottom: none; }
-.section-title { font-size: 16px; font-weight: 700; color: #0f172a; margin-bottom: 4px; }
-.section-sub { font-size: 13px; color: #64748b; margin-bottom: 14px; line-height: 1.5; }
-.sub-title { font-size: 13px; font-weight: 700; color: #0f172a; margin: 18px 0 8px; }
-.panel > .sub-title:first-child { margin-top: 0; }
-.intro-box { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px;
-             padding: 14px 16px; font-size: 13px; color: #1e3a5f; line-height: 1.6; }
-.notes { font-size: 12px; color: #64748b; line-height: 1.6; }
-.empty { font-size: 13px; color: #64748b; padding: 8px 0; }
-.kpi-grid { display: grid; gap: 10px; }
-.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 16px; }
-.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
-.legend { margin-top: 12px; font-size: 12px; color: #475569; }
-.legend-item { display: inline-block; margin-right: 18px; }
-.legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
-.cat-block + .cat-block { margin-top: 18px; }
-.cat-head { background: #f1f5f9; border-radius: 8px 8px 0 0; padding: 10px 14px; border-bottom: 2px solid #e2e8f0; }
-table { width: 100%; border-collapse: collapse; }
-th { background: #f8fafc; padding: 9px 12px; text-align: left; font-size: 11px;
-     font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
-     color: #64748b; border-bottom: 1px solid #e2e8f0; }
-.data td { padding: 7px 12px; font-size: 13px; line-height: 1.45; vertical-align: top;
-           border-bottom: 1px solid #f1f5f9; overflow-wrap: anywhere; }
-th.num, .data td.num { text-align: center; white-space: nowrap; }
-.bars td { padding: 6px 0; font-size: 13px; line-height: 1.4; vertical-align: middle; }
-.bar-label { width: 42%; padding-right: 16px !important; }
-.two-col .bar-label { width: 58%; }
-.two-col .bar-value { width: 46px; }
-.two-col .bar-note { width: 62px; }
-.bar-track { height: 8px; border-radius: 4px; background: #e2e8f0; }
-.bar-value { width: 84px; text-align: right; font-weight: 700; white-space: nowrap; }
-.bar-note { width: 84px; text-align: right; color: #64748b; font-size: 11px !important; white-space: nowrap; }
-.ftr { padding: 16px 32px; background: #f8fafc; font-size: 11px; color: #64748b; }
-/* Keep cards, rows and short blocks whole across PDF pages, and headings with their content. */
-.kpi-grid, .meta-grid, .two-col, .intro-box, .notes, .cat-head, .bars, .ftr, thead, tr { break-inside: avoid; }
-.section-title, .section-sub, .sub-title, .cat-head { break-after: avoid; }
-.ftr { break-before: avoid; }
-@media (max-width: 760px) { .two-col { grid-template-columns: 1fr; }
-                            .kpi-grid { grid-template-columns: 1fr 1fr !important; } }
-@media print { body { background: #fff; padding: 0; }
-               .page { border: none; border-radius: 0; } }
-"""
-
     notes_html = (
         "<div class='notes'>"
         "This report is built from mystery shopping visits to Cable &amp; Wireless Seychelles locations. On each visit a "
@@ -1322,30 +1186,15 @@ th.num, .data td.num { text-align: center; white-space: nowrap; }
         "</div>"
     )
 
-    return (
-        "<!doctype html>\n<html lang='en'>\n<head>\n"
-        "<meta charset='utf-8' />\n"
-        "<meta name='viewport' content='width=device-width,initial-scale=1' />\n"
-        "<title>CW Seychelles — Mystery Shopper Report</title>\n"
-        f"<style>{css}</style>\n"
-        "</head>\n<body>\n<div class='page'>\n"
-
-        # Header
-        "<div class='hdr'>\n"
-        f"<h1>Mystery Shopper Report &mdash; {report_type_label}</h1>\n"
-        f"<p>Cable &amp; Wireless Seychelles &middot; {scope_label}</p>\n"
-        f"<p>Generated by {_esc(generated_by)} &middot; {generated_date}</p>\n"
-        "</div>\n"
-
-        + "".join(sections)
-        + _section("About This Report", "How the scores are worked out.", notes_html)
-
-        # Footer
-        + "<div class='ftr'>"
-        f"Mystery Shopper Programme &mdash; Cable &amp; Wireless Seychelles &middot; {generated_date} &middot; Confidential"
-        "</div>\n"
-
-        "</div>\n</body>\n</html>"
+    sections.append(_section("About This Report", "How the scores are worked out.", notes_html))
+    return layout.page(
+        title="CW Seychelles — Mystery Shopper Report",
+        heading=f"Mystery Shopper Report &mdash; {report_type_label}",
+        scope=scope_label,
+        generated_by=_esc(generated_by),
+        generated_date=generated_date,
+        sections=sections,
+        footer="Mystery Shopper Programme",
     )
 
 
