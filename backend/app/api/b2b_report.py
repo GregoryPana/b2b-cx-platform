@@ -50,18 +50,11 @@ TIMEFRAME_ORDER = {"<1 month": 1, "<3 months": 2, "<6 months": 3, ">6 months": 4
 BUSINESS_LIMIT = 15
 
 EXTRA_CSS = """
-body { padding-bottom: 0; }
-.bars.long { break-inside: auto; }
-.bars .group td { padding-top: 14px; font-weight: 700; border-bottom: 1px solid #e2e8f0; }
-.bars .group:first-child td { padding-top: 0; }
-.bars .group { break-after: avoid; }
 .wide-notes .bar-note { width: 170px; }
-.bar-extra { width: 110px; text-align: right; color: #64748b; font-size: 11px !important; white-space: nowrap; }
-.stack { display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: #e2e8f0; margin-bottom: 10px; }
+.stack { display: flex; gap: 2px; height: 14px; border-radius: 4px; overflow: hidden; margin-bottom: 10px; }
 .stack-key { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 14px; font-size: 13px; }
 .stack-key .num { text-align: right; font-weight: 700; }
 .stack-key .cnt { text-align: right; color: #64748b; font-size: 11px; align-self: center; }
-.small { font-size: 11px; color: #64748b; margin-top: 3px; line-height: 1.45; }
 .quotes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .quote { background: #f8fafc; border-radius: 6px; padding: 10px 14px; break-inside: avoid; }
 .quote-label { font-size: 11px; font-weight: 700; color: #64748b; margin-bottom: 3px; }
@@ -150,18 +143,6 @@ def _is_open(item: dict) -> bool:
 
 
 # ── Building blocks ────────────────────────────────────────────────────────
-def _empty(text: str) -> str:
-    return f"<p class='empty'>{text}</p>"
-
-
-def _table(headings: list[tuple[str, str]], rows: str) -> str:
-    """`headings` are (label, attributes)."""
-    return (
-        "<table class='data'><thead><tr>" + "".join(f"<th {attributes}>{label}</th>" for label, attributes in headings)
-        + f"</tr></thead><tbody>{rows}</tbody></table>"
-    )
-
-
 def _action_table(items: list[dict], place: str | None = "Business") -> str:
     """`place` says where each action comes from: "Business" with its visit date, only the "Visit" date, or None."""
     rows = []
@@ -190,7 +171,7 @@ def _action_table(items: list[dict], place: str | None = "Business") -> str:
             f"<td>{item.get('action_support_needed') or '—'}</td></tr>"
         )
     headings = [("Action", "style='width:46%'"), (place, ""), ("Lead Owner", ""), ("Timeframe", ""), ("Support Needed", "")]
-    return _table([heading for heading in headings if heading[0]], "".join(rows))
+    return layout.table([heading for heading in headings if heading[0]], "".join(rows))
 
 
 def _split_panel(title: str, segments: list[tuple[str, int, str]], noun: str) -> str:
@@ -426,9 +407,9 @@ def _open_actions(payload: dict) -> str:
     actions = payload.get("action_points") or []
     open_items = sorted((item for item in actions if _is_open(item)), key=_timeframe_order)
     completed = len(actions) - len(open_items)
-    body = _action_table(open_items) if open_items else _empty("No open action points.")
+    body = _action_table(open_items) if open_items else layout.empty("No open action points.")
     if completed:
-        body += _empty(f"{layout.plural(completed, 'completed action point')} not listed here. The Action Points report shows them.")
+        body += layout.empty(f"{layout.plural(completed, 'completed action point')} not listed here. The Action Points report shows them.")
     return layout.section("Open Action Points", "Follow-up work recorded at visits, shortest timeframe first.", body)
 
 
@@ -445,8 +426,8 @@ def _all_visits(payload: dict) -> str:
         )
     return layout.section(
         "All Visits", "Every visit in this report. Only Approved visits have a score and count towards the results above.",
-        _table([("Date", ""), ("Business", ""), ("Status", ""), ("Average Rating", "class='num'")], rows)
-        if rows else _empty("No visits found for this report."),
+        layout.table([("Date", ""), ("Business", ""), ("Status", ""), ("Average Rating", "class='num'")], rows)
+        if rows else layout.empty("No visits found for this report."),
     )
 
 
@@ -515,7 +496,7 @@ def _visit_comparison(payload: dict) -> str:
         return ""
     return layout.section(
         "How This Account Compares", "This customer's ratings beside the average of all approved visits to every business.",
-        _table([("Question", "style='width:52%'"), ("This Visit", "class='num'"), ("All Visits", "class='num'"),
+        layout.table([("Question", "style='width:52%'"), ("This Visit", "class='num'"), ("All Visits", "class='num'"),
                 ("Difference", "class='num'")], rows),
     )
 
@@ -524,7 +505,7 @@ def _visit_follow_up(payload: dict) -> str:
     answers = payload.get("survey_question_details") or []
     concerns = [item for item in answers if _answer_level(item) == "low"]
     if concerns:
-        body = _table(
+        body = layout.table(
             [("Question", "style='width:48%'"), ("Answer", "class='num'"), ("Comment", "style='width:36%'")],
             "".join(
                 f"<tr><td>{_question(item)}</td><td class='num'>{_answer_badge(item)}</td>"
@@ -532,7 +513,7 @@ def _visit_follow_up(payload: dict) -> str:
             ),
         )
     else:
-        body = _empty("No low ratings or answers of concern on this visit." if answers else "No answers were recorded for this visit.")
+        body = layout.empty("No low ratings or answers of concern on this visit." if answers else "No answers were recorded for this visit.")
     actions = sorted(payload.get("action_points") or [], key=lambda item: (not _is_open(item), _timeframe_order(item)))
     if actions:
         body += "<div class='sub-title'>Action points</div>" + _action_table(actions, None)
@@ -575,10 +556,10 @@ def _all_answers(payload: dict) -> str:
                          f"<td style='color:#475569'>{comment or '—'}</td></tr>")
         blocks += (
             f"<div class='cat-block'><div class='cat-head'><div style='font-size:14px;font-weight:700'>{category}</div></div>"
-            + _table([("Question", "style='width:46%'"), ("Answer", "class='num' style='width:16%'"), ("Comment", "")], rows) + "</div>"
+            + layout.table([("Question", "style='width:46%'"), ("Answer", "class='num' style='width:16%'"), ("Comment", "")], rows) + "</div>"
         )
     return layout.section("All Survey Answers", "Every question from the visit, with the comments recorded.",
-                          blocks or _empty("No answers were recorded for this visit."))
+                          blocks or layout.empty("No answers were recorded for this visit."))
 
 
 # ── Action points report ───────────────────────────────────────────────────
@@ -614,10 +595,10 @@ def _action_report(payload: dict) -> list[str]:
     if open_items or not only:
         sections.append(layout.section(
             "Open Action Points", "Grouped by business, shortest timeframe first.",
-            by_business(open_items) or _empty("No open action points.")))
+            by_business(open_items) or layout.empty("No open action points.")))
     if completed or (only == "Completed"):
         sections.append(layout.section("Completed Action Points", "Grouped by business.",
-                                       by_business(completed) or _empty("No completed action points.")))
+                                       by_business(completed) or layout.empty("No completed action points.")))
     return sections
 
 
@@ -666,5 +647,5 @@ def render_report_html(payload: dict, generated_by: str) -> str:
         generated_date=datetime.utcnow().strftime("%d %B %Y at %H:%M UTC"),
         sections=sections,
         footer="B2B Customer Experience Programme",
-        extra_css=EXTRA_CSS,
+        extra_css=layout.DETAIL_CSS + EXTRA_CSS,
     )

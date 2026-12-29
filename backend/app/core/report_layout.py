@@ -77,6 +77,17 @@ th.num, .data td.num { text-align: center; white-space: nowrap; }
                .page { border: none; border-radius: 0; } }
 """
 
+# Additions for reports with grouped or long bar tables. The page ends flush so a full last page adds no blank one.
+DETAIL_CSS = """
+body { padding-bottom: 0; }
+.bars.long { break-inside: auto; }
+.bars .group td { padding-top: 14px; font-weight: 700; border-bottom: 1px solid #e2e8f0; }
+.bars .group:first-child td { padding-top: 0; }
+.bars .group { break-after: avoid; }
+.bar-extra { width: 110px; text-align: right; color: #64748b; font-size: 11px !important; white-space: nowrap; }
+.small { font-size: 11px; color: #64748b; margin-top: 3px; line-height: 1.45; }
+"""
+
 
 def plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
@@ -119,6 +130,18 @@ def section(title: str, sub: str, body: str) -> str:
         f"<div class='section-title'>{title}</div>\n"
         f"<div class='section-sub'>{sub}</div>\n"
         f"{body}</div>\n"
+    )
+
+
+def empty(text: str) -> str:
+    return f"<p class='empty'>{text}</p>"
+
+
+def table(headings: list[tuple[str, str]], rows: str) -> str:
+    """`headings` are (label, attributes)."""
+    return (
+        "<table class='data'><thead><tr>" + "".join(f"<th {attributes}>{label}</th>" for label, attributes in headings)
+        + f"</tr></thead><tbody>{rows}</tbody></table>"
     )
 
 
