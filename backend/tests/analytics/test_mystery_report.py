@@ -214,3 +214,140 @@ def test_html_nps_never_renders_negative_zero(db, ns, value, shown):
     html = render_mystery_report_html(result, "tester")
     assert "-0.00" not in html and ">-0<" not in html
     assert f">{shown}<" in html or shown in html
+
+
+# ------------------------------------------------- report insights (lifetime + single visit)
+def _html(result):
+    from app.api.mystery_shopper import render_mystery_report_html
+
+    return render_mystery_report_html(result, "tester")
+
+
+def test_lifetime_insights_match_hand_computed_values(db, ns):
+    insights = payload(db)["insights"]
+    # 1-5 store answers: (3+4 + 5+2 + 4+4) / 6 = 3.67 ; 0-10 answers: 61 / 9 = 6.78
+    assert [(c["category"], c["score_min"], c["score_max"], c["average"], c["count"]) for c in insights["category_scores"]] == [
+        ("Store Environment & Comfort", 1, 5, 3.67, 6),
+        ("Overall Experience (CSAT & NPS)", 0, 10, 6.78, 9),
+    ]
+    # Cleanliness (3+5+4)/3 = 4.0 beats comfort (4+2+4)/3 = 3.33; two questions -> one per list, no overlap
+    highlights = insights["question_highlights"]
+    assert [q["question_key"] for q in highlights["highest"]] == ["ms_store_cleanliness"]
+    assert [q["question_key"] for q in highlights["lowest"]] == ["ms_space_comfort"]
+    # Greeted within 30 seconds, Approved only: Yes, No, Yes (the Draft "Yes" is excluded)
+    assert [(s["yes_count"], s["no_count"], s["total_count"]) for s in insights["service_standards"]] == [(2, 1, 3)]
+    assert sorted((w["label"], w["count"], w["percent"]) for w in insights["waiting_time"]) == [
+        ("5-10 min", 1, 50.0), ("Under 5 min", 1, 50.0)]
+    assert insights["category_comparison"] == [] and insights["recommendation_rating"] is None
+
+
+def test_lifetime_html_shows_analytics_sections(db, ns):
+    html = _html(payload(db))
+    for title in ("What Stands Out", "Score by Category", "Service Standards and Speed", "Performance by Location",
+                  "Performance by Staff on Duty", "All Visits"):
+        assert title in html
+    assert "3.67 / 5" in html and "6.78 / 10" in html and "2 of 3" in html
+    assert html.index("Victoria</td>") < html.index("Anse Aux Pins</td>")  # 9.0 before 7.0
+    assert "How This Visit Compares" not in html and "Points to Follow Up" not in html
+
+
+def test_lifetime_html_ranks_staff_by_csat_with_visit_counts(db, fx, ns):
+    html = _html(payload(db))
+    staff = html[html.index("Performance by Staff on Duty"):html.index("All Visits")]
+    # Ben: 9.0 over 1 visit ; Ana: 7.0 over 2 visits
+    assert staff.index("Ben</td>") < staff.index("9.00") < staff.index("1 visit<") < staff.index("Ana</td>")
+    assert staff.index("Ana</td>") < staff.index("7.00") < staff.index("2 visits<")
+    assert "15 highest scoring" not in staff
+    for n in range(14):  # 16 names in total: analytics returns 15, and the report says so
+        fx.mystery_scores(fx.mystery_visit(ns.l1, "Approved", staff=f"Extra {n:02d}"), staff_sat=8)
+    assert "Shows the 15 highest scoring names." in _html(payload(db))
+    assert "Performance by Staff on Duty" not in _html(payload(db, "survey", visit_id=ns.m2))
+
+
+def test_location_scope_uses_location_name_and_hides_single_row_ranking(db, ns):
+    html = _html(payload(db, "survey", location_id=ns.l1))
+    assert "Anse Aux Pins · All Dates" in html
+    assert "Performance by Location" not in html
+    assert "Performance by Staff on Duty" not in html  # only Ana has Approved visits here
+
+
+def test_empty_scope_renders_without_insight_sections(db, ns):
+    html = _html(payload(db, "date", date_from="2030-01-01"))
+    assert "No visits found" in html
+    for title in ("What Stands Out", "Score by Category", "Service Standards and Speed", "Performance by Location",
+                  "Performance by Staff on Duty"):
+        assert title not in html
+
+
+def test_single_visit_insights_compare_with_all_approved_visits(db, ns):
+    result = payload(db, "survey", visit_id=ns.m2)
+    insights = result["insights"]
+    # m2: (5+2)/2 = 3.5 vs 3.67 ; (7+8+10)/3 = 8.33 vs 6.78
+    assert [(c["category"], c["average"], c["overall_average"]) for c in insights["category_comparison"]] == [
+        ("Store Environment & Comfort", 3.5, 3.67), ("Overall Experience (CSAT & NPS)", 8.33, 6.78)]
+    assert insights["recommendation_rating"] == 7
+    html = _html(result)
+    assert "7 / 10" in html and "Passive (7–8)" in html
+    assert "0 / 1" in html  # the one Yes/No standard was answered No
+    assert "0.2 below" in html and "1.5 above" in html  # 3.5-3.7 and 8.3-6.8, as printed
+    # A one-visit NPS index and "1 visit / 1 location" cards carry no information.
+    assert "NPS — Would Recommend?" not in html and "Locations Covered" not in html
+
+
+def test_single_visit_follow_up_lists_low_answers_actions_and_comment(db, ns):
+    db.execute(
+        text("UPDATE mystery_shopper_answers SET verbatim='No seats', actions=CAST(:a AS jsonb) "
+             "WHERE visit_id=CAST(:v AS uuid) AND question_id=(SELECT id FROM questions WHERE question_key='ms_space_comfort')"),
+        {"v": ns.m2, "a": '[{"action_required": "Add seating", "action_owner": "Facilities", "action_timeframe": "<1 month"}, {"action_required": ""}]'},
+    )
+    html = _html(payload(db, "survey", visit_id=ns.m2))
+    follow_up = html[html.index("Points to Follow Up"):html.index("All Survey Answers")]
+    assert "No seats" in follow_up and "2 / 5" in follow_up and "No ✗" in follow_up
+    assert "5 / 5" not in follow_up and "8 / 10" not in follow_up
+    assert "Add seating" in follow_up and "Facilities" in follow_up and "&lt;1 month" in follow_up
+    assert follow_up.count("From Q") == 1  # the blank action is not a row
+    clean = _html(payload(db, "survey", visit_id=ns.m3))
+    assert "No low scores or missed standards" in clean and "closing comment" in clean and "Great" in clean
+
+
+def test_unapproved_visit_report_explains_missing_scores(db, ns):
+    result = payload(db, "survey", visit_id=ns.m4)
+    assert result["insights"]["category_comparison"] == [] and result["insights"]["recommendation_rating"] is None
+    html = _html(result)
+    assert "not Approved, so it has no scores yet" in html and "How This Visit Compares" not in html
+
+
+def test_free_text_is_escaped_in_both_reports(db, fx):
+    attack = "<img src=x onerror=alert(1)>"
+    visit = fx.mystery_visit(fx.location(f"Loc {attack}"), "Approved", staff=attack, purpose=attack)
+    fx.mystery_scores(visit, nps=2, ms_store_cleanliness=1, ms_space_comfort=2)
+    fx.mystery_answer(visit, "ms_final_comments", None, attack)
+    fx.mystery_answer(visit, "ms_waiting_time", None, attack)
+    db.execute(
+        text("UPDATE mystery_shopper_answers SET verbatim=:t, actions=jsonb_build_array(jsonb_build_object("
+             "'action_required', CAST(:t AS text), 'action_owner', CAST(:t AS text))) WHERE visit_id=CAST(:v AS uuid)"),
+        {"t": attack, "v": visit},
+    )
+    db.execute(text("UPDATE mystery_shopper_assessments SET shopper_name=:t WHERE visit_id=CAST(:v AS uuid)"), {"t": attack, "v": visit})
+    from app.api.mystery_shopper import render_mystery_report_html
+
+    for result in (payload(db), payload(db, "survey", visit_id=visit)):
+        html = render_mystery_report_html(result, attack)
+        assert "<img" not in html
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html
+
+
+def test_waiting_times_follow_questionnaire_order():
+    from app.api.mystery_shopper import order_mystery_choices
+
+    rows = [{"label": "15+ minutes", "count": 3}, {"label": "Legacy", "count": 0}, {"label": "Under 3 minutes", "count": 1}]
+    assert [(r["label"], r["percent"]) for r in order_mystery_choices(rows, "ms_waiting_time")] == [
+        ("Under 3 minutes", 25.0), ("15+ minutes", 75.0), ("Legacy", 0.0)]
+    assert order_mystery_choices([], "ms_waiting_time") == []
+
+
+@pytest.mark.parametrize("percent,level", [(100, "high"), (80, "high"), (79.99, "mid"), (50, "mid"), (49.99, "low"), (None, "neutral")])
+def test_pass_rate_bands_match_the_analytics_page(percent, level):
+    from app.api.mystery_shopper import mystery_pass_rate_level
+
+    assert mystery_pass_rate_level(percent) == level
