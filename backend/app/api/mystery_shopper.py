@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import html as html_lib
 import json
 import os
 import re
@@ -306,6 +307,101 @@ def mystery_quality_level(value: Any) -> str:
     return _mystery_level("mystery_quality", value)
 
 
+MYSTERY_CATEGORY_ORDER = [
+    "External Environment & First Impression",
+    "Store Environment & Comfort",
+    "Staff Appearance & Professionalism",
+    "Customer Service Interaction",
+    "Time & Efficiency",
+    "Overall Experience (CSAT & NPS)",
+]
+# Same bands as the "Pass Rate" chart on the dashboard analytics page.
+MYSTERY_PASS_RATE_THRESHOLDS = (80.0, 50.0)
+MYSTERY_REPORT_HIGHLIGHT_LIMIT = 3
+
+
+def mystery_pass_rate_level(percent: Any) -> str:
+    if percent is None:
+        return "neutral"
+    good_at, warn_at = MYSTERY_PASS_RATE_THRESHOLDS
+    return "high" if float(percent) >= good_at else ("mid" if float(percent) >= warn_at else "low")
+
+
+def _valid_question_averages(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Question averages that have ratings and sit inside their declared scale."""
+    valid = []
+    for item in items:
+        low, high, average = item.get("score_min"), item.get("score_max"), item.get("average_score")
+        if low is None or high is None or high <= low or average is None:
+            continue
+        if low <= average <= high and int(item.get("response_count") or 0) > 0:
+            valid.append(item)
+    return valid
+
+
+def rollup_mystery_categories(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Answer-weighted mean per category and exact declared scale.
+
+    Mirrors ``buildMysteryCategoryRollup`` on the analytics page: scales are never mixed or normalized.
+    """
+    groups: dict[tuple[str, Any, Any], list[float]] = {}
+    for item in _valid_question_averages(items):
+        key = (str(item.get("category") or "Uncategorized"), item["score_min"], item["score_max"])
+        totals = groups.setdefault(key, [0.0, 0])
+        totals[0] += float(item["average_score"]) * int(item["response_count"])
+        totals[1] += int(item["response_count"])
+
+    def rank(key: tuple[str, Any, Any]) -> tuple[Any, ...]:
+        order = MYSTERY_CATEGORY_ORDER
+        return (order.index(key[0]) if key[0] in order else len(order), key)
+
+    return [
+        {
+            "category": key[0],
+            "score_min": key[1],
+            "score_max": key[2],
+            "average": round(groups[key][0] / groups[key][1], 2),
+            "count": int(groups[key][1]),
+        }
+        for key in sorted(groups, key=rank)
+    ]
+
+
+def rank_mystery_questions(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Highest and lowest rated 1-5 questions; one scale only, and never the same question in both lists."""
+    ranked = sorted(
+        (item for item in _valid_question_averages(items) if item["score_min"] == 1 and item["score_max"] == 5),
+        key=lambda item: (-float(item["average_score"]), int(item.get("question_number") or 0)),
+    )
+    size = min(MYSTERY_REPORT_HIGHLIGHT_LIMIT, len(ranked) // 2)
+    return {"highest": ranked[:size], "lowest": ranked[::-1][:size]}
+
+
+def order_mystery_choices(rows: list[dict[str, Any]], question_key: str) -> list[dict[str, Any]]:
+    """Distribution rows in questionnaire order (shortest wait first) with their share of answers."""
+    question = next((q for q in MYSTERY_SHOPPER_QUESTIONS if q["question_key"] == question_key), None)
+    choices = json.loads((question or {}).get("choices") or "[]")
+    total = sum(int(row.get("count") or 0) for row in rows)
+    ordered = sorted(rows, key=lambda row: choices.index(row["label"]) if row["label"] in choices else len(choices))
+    return [
+        {"label": row["label"], "count": int(row["count"] or 0), "percent": round(int(row["count"] or 0) / total * 100, 1)}
+        for row in ordered
+        if total
+    ]
+
+
+def compare_mystery_categories(
+    selected: list[dict[str, Any]], overall: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Selected-visit category means beside the all-visit means, matched on the same declared scale."""
+    overall_by_key = {(row["category"], row["score_min"], row["score_max"]): row["average"] for row in overall}
+    compared = []
+    for row in selected:
+        key = (row["category"], row["score_min"], row["score_max"])
+        compared.append({**row, "overall_average": overall_by_key.get(key)})
+    return compared
+
+
 def build_mystery_report_payload(
     db: Session,
     report_type: str | None,
@@ -325,7 +421,11 @@ def build_mystery_report_payload(
       authoritative ``mystery_shopper_answers`` table.
     * ``overall_*`` metrics are lifetime: all locations, all dates, Approved only.
     """
-    from ..routers.analytics import get_comprehensive_analytics, get_question_averages
+    from ..routers.analytics import (
+        get_comprehensive_analytics,
+        get_question_averages,
+        get_yes_no_question_analytics,
+    )
 
     if visit_id:
         try:
@@ -465,6 +565,19 @@ def build_mystery_report_payload(
         db=db,
     )
 
+    yes_no_items = [
+        item
+        for item in get_yes_no_question_analytics(
+            survey_type="Mystery Shopper",
+            mystery_location_ids=location_filter,
+            date_from=effective_date_from,
+            date_to=effective_date_to,
+            visit_id=scoped_visit_id,
+            db=db,
+        ).get("items") or []
+        if item["total_count"] > 0
+    ]
+
     has_question_number = has_column(db, "questions", "question_number")
     question_number_select = "q.question_number" if has_question_number else "q.id"
 
@@ -495,6 +608,32 @@ def build_mystery_report_payload(
         item for item in question_items
         if not is_overall_experience(item) and item.get("score_min") == 1 and item.get("score_max") == 5
     ])
+
+    selected_mystery = analytics_selected.get("mystery_shopper") or {}
+    category_scores = rollup_mystery_categories(question_items)
+    insights: dict[str, Any] = {
+        "category_scores": category_scores,
+        "question_highlights": rank_mystery_questions(question_items),
+        "service_standards": yes_no_items,
+        "waiting_time": order_mystery_choices(
+            selected_mystery.get("waiting_time_distribution") or [], "ms_waiting_time"),
+        "service_completion": order_mystery_choices(
+            selected_mystery.get("service_completion_distribution") or [], "ms_service_completion_time"),
+        "category_comparison": [],
+        "recommendation_rating": None,
+    }
+    if is_single_visit:
+        # Benchmark = every approved visit (all locations, all dates), the same scope as the ``overall_*`` metrics.
+        overall_items = list(get_question_averages(survey_type="Mystery Shopper", db=db).get("items") or [])
+        insights["category_comparison"] = compare_mystery_categories(
+            category_scores, rollup_mystery_categories(overall_items))
+        # One visit has one recommendation answer: report the rating itself, not an NPS index of one.
+        insights["recommendation_rating"] = next(
+            (int(item["average_score"]) for item in _valid_question_averages(question_items)
+             if item.get("question_key") == "ms_recommend_outlet_nps"
+             and item["score_min"] == 0 and item["score_max"] == 10),
+            None,
+        )
 
     selected_visit_info = None
     survey_question_details: list[dict[str, Any]] = []
@@ -546,6 +685,7 @@ def build_mystery_report_payload(
                 SELECT
                     q.id AS question_id,
                     {question_number_select} AS question_number,
+                    q.question_key,
                     q.category,
                     q.question_text,
                     q.input_type,
@@ -553,7 +693,8 @@ def build_mystery_report_payload(
                     q.score_max,
                     r.score,
                     r.answer_text,
-                    r.verbatim
+                    r.verbatim,
+                    r.actions
                 FROM {answer_table} r
                 JOIN questions q ON q.id = r.question_id AND q.survey_type_id = :survey_type_id
                 JOIN visits v ON v.id = r.visit_id AND v.survey_type_id = :survey_type_id
@@ -563,7 +704,9 @@ def build_mystery_report_payload(
             ),
             {"visit_id": visit_id, "survey_type_id": survey_type_id},
         ).mappings().all()
-        survey_question_details = [dict(row) for row in qrows]
+        survey_question_details = [
+            {**dict(row), "actions": normalize_actions_value(row["actions"])} for row in qrows
+        ]
 
     return {
         "filters": {
@@ -598,6 +741,7 @@ def build_mystery_report_payload(
             "selected_population": "approved_only",
             "overall_scope": "all_locations_all_dates_approved",
         },
+        "insights": insights,
         "analytics_selected": analytics_selected,
         "analytics_overall": analytics_overall,
         "selected_visit_info": selected_visit_info,
@@ -626,9 +770,15 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
     filters = payload.get("filters", {}) or {}
     summary = payload.get("summary", {}) or {}
     metrics = payload.get("mystery_metrics", {}) or {}
+    insights = payload.get("insights", {}) or {}
     selected_visit_info = payload.get("selected_visit_info") or {}
     visit_details = payload.get("visit_details") or []
     survey_question_details = payload.get("survey_question_details") or []
+    is_visit_report = bool(selected_visit_info)
+
+    def _esc(value: Any) -> str:
+        # Shopper comments, names and lookups are free text: never let them become report markup.
+        return html_lib.escape(str(value))
 
     REPORT_TYPE_LABELS_HUMAN = {
         "lifetime": "Lifetime Overview",
@@ -642,10 +792,12 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
     if selected_visit_info.get("location_name"):
         scope_parts.append(selected_visit_info["location_name"])
     elif filters.get("location_id"):
-        scope_parts.append(f"Location {filters['location_id']}")
+        scope_parts.append((visit_details[0].get("location_name") if visit_details else None) or f"Location {filters['location_id']}")
     else:
         scope_parts.append("All Locations")
-    if filters.get("date_from") and filters.get("date_to"):
+    if is_visit_report:
+        scope_parts.append(f"Visit on {selected_visit_info.get('visit_date') or 'unknown date'}")
+    elif filters.get("date_from") and filters.get("date_to"):
         scope_parts.append(f"{filters['date_from']} to {filters['date_to']}")
     elif filters.get("date_from"):
         scope_parts.append(f"From {filters['date_from']}")
@@ -653,7 +805,7 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
         scope_parts.append(f"Up to {filters['date_to']}")
     else:
         scope_parts.append("All Dates")
-    scope_label = " · ".join(scope_parts)
+    scope_label = _esc(" · ".join(str(part) for part in scope_parts))
 
     # ── Helper: numeric score → colour tokens ──────────────────────────────
     def _score_level(score: Any, score_max: Any) -> str:
@@ -664,25 +816,39 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             return "low" if s <= 2 else ("mid" if s == 3 else "high")
         return "low" if s <= 5 else ("mid" if s <= 7 else "high")
 
+    def _mean_level(average: Any, score_min: Any, score_max: Any) -> str:
+        """Means use the KPI thresholds for the two standard scales; other scales have no agreed bands."""
+        if (score_min, score_max) == (1, 5):
+            return mystery_quality_level(average)
+        if (score_min, score_max) == (0, 10):
+            return mystery_overall_experience_level(average)
+        return "neutral"
+
     _COLORS = {
         "high":    ("d1fae5", "065f46", "6ee7b7"),
         "mid":     ("fef3c7", "92400e", "fcd34d"),
         "low":     ("fee2e2", "991b1b", "fca5a5"),
         "neutral": ("f1f5f9", "475569", "cbd5e1"),
     }
+    _BAR_COLORS = {"high": "10b981", "mid": "f59e0b", "low": "ef4444", "neutral": "64748b"}
 
     def _badge(text: str, level: str) -> str:
         bg, fg, bd = _COLORS.get(level, _COLORS["neutral"])
         return (
             f'<span style="display:inline-block;padding:3px 10px;border-radius:4px;'
             f'background:#{bg};color:#{fg};border:1px solid #{bd};'
-            f'font-weight:700;font-size:12px;white-space:nowrap">{text}</span>'
+            f'font-weight:700;font-size:12px;white-space:nowrap">{_esc(text)}</span>'
         )
 
     def _score_badge(score: Any, score_max: Any) -> str:
         if score is None:
             return '<span style="color:#94a3b8">—</span>'
         return _badge(f"{score} / {score_max}", _score_level(score, score_max))
+
+    def _answer_level(item: dict[str, Any]) -> str:
+        if item.get("score") is not None and item.get("score_max") is not None:
+            return _score_level(item["score"], item["score_max"])
+        return {"yes": "high", "no": "low"}.get(str(item.get("answer_text") or "").strip().lower(), "neutral")
 
     def _answer_badge(item: dict[str, Any]) -> str:
         score = item.get("score")
@@ -694,21 +860,12 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             return _badge("Yes ✓", "high")
         if answer.lower() == "no":
             return _badge("No ✗", "low")
-        return f'<span style="font-size:13px;color:#0f172a">{answer or "—"}</span>'
+        return f'<span style="font-size:13px;color:#0f172a">{_esc(answer or "—")}</span>'
 
     def _status_badge(status: Any) -> str:
         s = str(status or "").strip()
-        level_map = {"Approved": "high", "Submitted": "mid", "Pending Review": "mid", "Rejected": "low", "Draft": "neutral"}
+        level_map = {"Approved": "high", "Pending": "mid", "Needs Changes": "mid", "Rejected": "low", "Draft": "neutral"}
         return _badge(s or "—", level_map.get(s, "neutral"))
-
-    def _nps_level(nps: Any) -> str:
-        return mystery_nps_level(nps)
-
-    def _csat_level(csat: Any) -> str:
-        return mystery_csat_level(csat)
-
-    def _avg_score_level(avg: Any) -> str:
-        return mystery_overall_experience_level(avg)
 
     def _fmt(value: Any, decimals: int = 1) -> str:
         if value is None or value == "":
@@ -718,11 +875,41 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             # Rounding can leave a negative zero (e.g. -0.4 at 0 dp); never render "-0".
             return formatted[1:] if formatted.startswith("-") and float(formatted) == 0 else formatted
         except Exception:
-            return str(value)
+            return _esc(value)
 
     def _disp_q_num(raw: Any) -> int:
         n = int(raw or 0)
         return n - 2000 if n > 1000 else n
+
+    def _question_label(item: dict[str, Any]) -> str:
+        return (
+            f'<span style="color:#64748b;font-weight:600">Q{_disp_q_num(item.get("question_number"))}</span> '
+            f'{_esc(item.get("question_text") or "—")}'
+        )
+
+    def _section(title: str, sub: str, body: str) -> str:
+        return (
+            "<div class='section'>\n"
+            f"<div class='section-title'>{title}</div>\n"
+            f"<div class='section-sub'>{sub}</div>\n"
+            f"{body}</div>\n"
+        )
+
+    def _bar_row(label: str, percent: float, level: str, value: str, note: str) -> str:
+        """Label, horizontal bar and exact value. `label` must already be escaped."""
+        width = max(0.0, min(100.0, float(percent)))
+        return (
+            "<tr>"
+            f"<td class='bar-label'>{label}</td>"
+            "<td class='bar-cell'><div class='bar-track'>"
+            f"<div style='height:8px;border-radius:4px;width:{width:.1f}%;background:#{_BAR_COLORS[level]}'></div></div></td>"
+            f"<td class='bar-value'>{value}</td>"
+            f"<td class='bar-note'>{note}</td>"
+            "</tr>"
+        )
+
+    def _plural(count: int, noun: str) -> str:
+        return f"{count} {noun}{'' if count == 1 else 's'}"
 
     # ── KPI cards ──────────────────────────────────────────────────────────
     def _kpi_card(label: str, value_str: str, level: str, explanation: str) -> str:
@@ -733,9 +920,9 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
         bd = bd_map.get(level, "#e2e8f0")
         fg = fg_map.get(level, "#0f172a")
         return (
-            f'<div style="border-radius:10px;border:1px solid {bd};padding:16px;background:{bg};color:{fg}">'
+            f'<div style="border-radius:10px;border:1px solid {bd};padding:12px 14px;background:{bg};color:{fg}">'
             f'<div style="font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;margin-bottom:6px;opacity:0.75">{label}</div>'
-            f'<div style="font-size:28px;font-weight:700;line-height:1">{value_str}</div>'
+            f'<div style="font-size:26px;font-weight:700;line-height:1">{value_str}</div>'
             f'<div style="font-size:11px;margin-top:8px;opacity:0.8;line-height:1.4">{explanation}</div>'
             f'</div>'
         )
@@ -744,36 +931,52 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
     csat_val = metrics.get("selected_csat")
     oe_val = metrics.get("selected_overall_experience")
     sq_val = metrics.get("selected_quality")
+    standards = insights.get("service_standards") or []
 
+    if is_visit_report:
+        rating = insights.get("recommendation_rating")
+        rating_level = "neutral" if rating is None else ("high" if rating >= 9 else ("mid" if rating >= 7 else "low"))
+        rating_group = {"high": "Promoter (9–10)", "mid": "Passive (7–8)", "low": "Detractor (0–6)"}.get(rating_level, "No rating recorded")
+        met = sum(int(item["yes_count"]) for item in standards)
+        checked = sum(int(item["yes_count"]) + int(item["no_count"]) for item in standards)
+        overall_csat = metrics.get("overall_csat")
+        kpi_cards = [
+            _kpi_card("Would Recommend?", f"{rating} / 10" if rating is not None else "—", rating_level, rating_group),
+            _kpi_card("CSAT — Satisfaction Score", _fmt(csat_val, 2), mystery_csat_level(csat_val),
+                      "Out of 10." + (f" All-visit average {_fmt(overall_csat, 1)}." if overall_csat is not None else "")),
+            _kpi_card("Overall Experience Score", _fmt(oe_val, 2), mystery_overall_experience_level(oe_val),
+                      "Out of 10. Satisfaction and recommendation ratings."),
+            _kpi_card("Service Quality Score", _fmt(sq_val, 2), mystery_quality_level(sq_val),
+                      "Out of 5. Store, staff and service ratings."),
+            _kpi_card("Service Standards Met", f"{met} / {checked}" if checked else "—",
+                      mystery_pass_rate_level(met / checked * 100 if checked else None),
+                      "Yes/No checks answered Yes."),
+        ]
+    else:
+        kpi_cards = [
+            _kpi_card("Total Mystery Visits", str(summary.get("total_visits", 0)), "neutral",
+                      f"All statuses. {summary.get('approved_visits', 0)} Approved and counted in the scores."),
+            _kpi_card("Locations Covered", str(summary.get("total_locations", 0)), "neutral",
+                      "Different locations visited."),
+            _kpi_card("NPS — Would Recommend?", _fmt(nps_val, 2), mystery_nps_level(nps_val),
+                      "From −100 to +100. 50 or above is excellent; below 0 needs immediate attention."),
+            _kpi_card("CSAT — Satisfaction Score", _fmt(csat_val, 2), mystery_csat_level(csat_val),
+                      "Out of 10. 8 or above is excellent; below 6 is a concern."),
+            _kpi_card("Overall Experience Score", _fmt(oe_val, 2), mystery_overall_experience_level(oe_val),
+                      "Out of 10. Satisfaction and recommendation ratings."),
+            _kpi_card("Service Quality Score", _fmt(sq_val, 2), mystery_quality_level(sq_val),
+                      "Out of 5. Store, staff and service ratings."),
+        ]
+    kpi_columns = len(kpi_cards)
+    legend_html = "".join(
+        f"<span class='legend-item'><span class='legend-dot' style='background:#{_BAR_COLORS[level]}'></span>{label}</span>"
+        for level, label in [("high", "Good"), ("mid", "Needs attention"), ("low", "Priority area")]
+    )
     kpi_html = (
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:12px">'
-        + _kpi_card("Total Mystery Visits", str(summary.get("total_visits", 0)), "neutral",
-                    f"Visits listed in this report across all statuses ({summary.get('approved_visits', 0)} Approved). "
-                    "NPS, CSAT and the score KPIs below use Approved visits only.")
-        + _kpi_card("Locations Covered", str(summary.get("total_locations", 0)), "neutral",
-                    "How many different Cable & Wireless Seychelles locations were visited.")
-        + _kpi_card("NPS — Would Recommend?", _fmt(nps_val, 2), _nps_level(nps_val),
-                    "Net Promoter Score. Ranges from −100 to +100. "
-                    "Above 50 is excellent; 0–49 is good; below 0 needs immediate attention.")
-        + _kpi_card("CSAT — Satisfaction Score", _fmt(csat_val, 2), _csat_level(csat_val),
-                    "Customer Satisfaction score (0–10 scale). "
-                    "8 or above is excellent; 6–7.9 needs improvement; below 6 is a concern.")
-        + _kpi_card("Overall Experience Score", _fmt(oe_val, 2), _avg_score_level(oe_val),
-                    "Answer-weighted mean of Overall Experience ratings declared on the 0–10 scale, including recommendation ratings (not the NPS index). Incompatible scales are excluded.")
-        + _kpi_card("Service Quality Score", _fmt(sq_val, 2), mystery_quality_level(sq_val),
-                    "Answer-weighted mean of service delivery and staff-behaviour ratings declared on the 1–5 scale. Incompatible scales are excluded.")
-        + '</div>'
+        f"<div class='kpi-grid' style='grid-template-columns:repeat({kpi_columns},1fr)'>" + "".join(kpi_cards) + "</div>"
+        f"<div class='legend'>{legend_html}</div>"
     )
 
-    # ── Single-visit detail block ──────────────────────────────────────────
-    CATEGORY_ORDER = [
-        "External Environment & First Impression",
-        "Store Environment & Comfort",
-        "Staff Appearance & Professionalism",
-        "Customer Service Interaction",
-        "Time & Efficiency",
-        "Overall Experience (CSAT & NPS)",
-    ]
     CATEGORY_DESCRIPTIONS = {
         "External Environment & First Impression": "How the store looks from outside and first impressions when entering — signage, cleanliness, and welcoming atmosphere.",
         "Store Environment & Comfort": "The inside of the store — tidiness, temperature, seating, displays, and how easy it is to find your way around.",
@@ -783,13 +986,16 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
         "Overall Experience (CSAT & NPS)": "The customer's overall impression — their satisfaction rating and likelihood to recommend the service to others.",
     }
 
-    grouped_questions: dict[str, list[dict[str, Any]]] = {}
-    for row in survey_question_details:
-        grouped_questions.setdefault(str(row.get("category") or "Uncategorized"), []).append(row)
+    sections: list[str] = []
 
-    survey_detail_html = ""
-    if selected_visit_info:
+    if is_visit_report:
+        # ── Visit facts ────────────────────────────────────────────────────
         vi = selected_visit_info
+        answers_by_key = {item.get("question_key"): item for item in survey_question_details if item.get("question_key")}
+
+        def _text_answer(key: str) -> str:
+            return str((answers_by_key.get(key) or {}).get("answer_text") or "").strip()
+
         meta_items = [
             ("Location", vi.get("location_name")),
             ("Visit Date", vi.get("visit_date")),
@@ -797,76 +1003,259 @@ def render_mystery_report_html(payload: dict[str, Any], generated_by: str) -> st
             ("Purpose of Visit", vi.get("purpose_of_visit")),
             ("Staff on Duty", vi.get("staff_on_duty")),
             ("Shopper Name", vi.get("shopper_name")),
+            ("Waiting Time", _text_answer("ms_waiting_time")),
+            ("Time to Complete Service", _text_answer("ms_service_completion_time")),
             ("Status", vi.get("status")),
         ]
-        meta_html = "".join(
+        meta_html = "<div class='meta-grid'>" + "".join(
             f'<div style="padding:8px 12px;background:#f8fafc;border-radius:6px">'
             f'<div style="font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;margin-bottom:2px">{label}</div>'
-            f'<div style="font-size:14px;font-weight:500;color:#0f172a">{val or "—"}</div>'
+            f'<div style="font-size:14px;font-weight:500;color:#0f172a">{_esc(val)}</div>'
             f'</div>'
             for label, val in meta_items if val
-        )
-        survey_detail_html = (
-            '<div style="margin-top:0">'
-            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:20px">'
-            + meta_html + '</div>'
-        )
+        ) + "</div>"
+        not_scored = "" if vi.get("status") in (None, "Approved") else (
+            " This visit is not Approved, so it has no scores yet.")
+        sections.append(_section("Visit at a Glance", f"The main facts and headline scores for this visit.{not_scored}",
+                                 meta_html + kpi_html))
 
-        if grouped_questions:
-            ordered_cats = [c for c in CATEGORY_ORDER if c in grouped_questions] + [c for c in grouped_questions if c not in CATEGORY_ORDER]
-            for category in ordered_cats:
-                items = grouped_questions[category]
-                cat_desc = CATEGORY_DESCRIPTIONS.get(category, "")
-                q_rows = "".join(
-                    f'<tr>'
-                    f'<td style="width:40%;vertical-align:top;padding:10px 12px">'
-                    f'<div style="font-size:11px;color:#64748b;font-weight:600;margin-bottom:2px">Q{_disp_q_num(item.get("question_number"))}</div>'
-                    f'<div style="font-size:13px;color:#0f172a">{item.get("question_text") or "—"}</div>'
-                    f'</td>'
-                    f'<td style="width:20%;vertical-align:top;padding:10px 12px;text-align:center">{_answer_badge(item)}</td>'
-                    f'<td style="width:40%;vertical-align:top;padding:10px 12px;font-size:13px;color:#475569">{item.get("verbatim") or "—"}</td>'
-                    f'</tr>'
-                    for item in items
-                )
-                survey_detail_html += (
-                    f'<div style="margin-bottom:24px">'
-                    f'<div style="background:#f1f5f9;border-radius:8px 8px 0 0;padding:10px 14px;border-bottom:2px solid #e2e8f0">'
-                    f'<div style="font-size:14px;font-weight:700;color:#0f172a">{category}</div>'
-                    f'{"<div style=font-size:12px;color:#64748b;margin-top:2px>" + cat_desc + "</div>" if cat_desc else ""}'
-                    f'</div>'
-                    f'<table style="width:100%;border-collapse:collapse">'
-                    f'<thead><tr>'
-                    f'<th style="width:40%;padding:8px 12px;background:#f8fafc;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;text-align:left;border-bottom:1px solid #e2e8f0">Question</th>'
-                    f'<th style="width:20%;padding:8px 12px;background:#f8fafc;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;text-align:center;border-bottom:1px solid #e2e8f0">Score / Answer</th>'
-                    f'<th style="width:40%;padding:8px 12px;background:#f8fafc;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;color:#64748b;text-align:left;border-bottom:1px solid #e2e8f0">Verbatim / Comments</th>'
-                    f'</tr></thead>'
-                    f'<tbody>{q_rows}</tbody>'
-                    f'</table>'
-                    f'</div>'
-                )
-        survey_detail_html += '</div>'
+        # ── This visit vs all visits ───────────────────────────────────────
+        comparison = insights.get("category_comparison") or []
+        if comparison:
+            def _difference(row: dict[str, Any]) -> str:
+                if row["overall_average"] is None:
+                    return "—"
+                # Subtract the figures as printed, so the row always adds up for the reader.
+                value = round(float(_fmt(row["average"], 1)) - float(_fmt(row["overall_average"], 1)), 1)
+                if value == 0:
+                    return '<span style="color:#475569">Same</span>'
+                word, arrow, color = ("above", "▲", "065f46") if value > 0 else ("below", "▼", "991b1b")
+                return f'<span style="color:#{color};font-weight:600">{arrow} {abs(value):.1f} {word}</span>'
 
-    # ── Visit summary table ────────────────────────────────────────────────
-    visit_rows_html = ""
-    for row in visit_details:
-        avg = row.get("avg_score")
-        avg_level = _avg_score_level(avg)
-        bg, fg, bd = _COLORS.get(avg_level, _COLORS["neutral"])
-        avg_cell = (
-            f'<span style="background:#{bg};color:#{fg};border:1px solid #{bd};border-radius:4px;padding:2px 8px;font-weight:700;font-size:12px">{_fmt(avg, 2)}</span>'
-            if avg is not None else '<span style="color:#94a3b8">—</span>'
+            comparison_rows = "".join(
+                "<tr>"
+                f"<td>{_esc(row['category'])}</td>"
+                f"<td class='num'>{_badge(_fmt(row['average'], 1) + ' / ' + str(row['score_max']), _mean_level(row['average'], row['score_min'], row['score_max']))}</td>"
+                f"<td class='num'>{_fmt(row['overall_average'], 1)} / {_esc(row['score_max'])}</td>"
+                f"<td class='num'>{_difference(row)}</td>"
+                "</tr>"
+                for row in comparison
+            )
+            sections.append(_section(
+                "How This Visit Compares",
+                "Average score by category for this visit, beside the average of all approved visits at every location.",
+                "<table class='data'><thead><tr><th>Category</th><th class='num'>This Visit</th>"
+                f"<th class='num'>All Visits</th><th class='num'>Difference</th></tr></thead><tbody>{comparison_rows}</tbody></table>",
+            ))
+
+        # ── Follow-up ──────────────────────────────────────────────────────
+        low_items = [item for item in survey_question_details if _answer_level(item) == "low"]
+        if low_items:
+            follow_up_html = (
+                "<table class='data'><thead><tr><th style='width:48%'>Question</th><th class='num'>Answer</th>"
+                "<th style='width:36%'>Shopper Comment</th></tr></thead><tbody>"
+                + "".join(
+                    f"<tr><td>{_question_label(item)}</td><td class='num'>{_answer_badge(item)}</td>"
+                    f"<td style='color:#475569'>{_esc(item.get('verbatim') or '—')}</td></tr>"
+                    for item in low_items
+                )
+                + "</tbody></table>"
+            )
+        elif survey_question_details:
+            follow_up_html = "<p class='empty'>No low scores or missed standards were recorded on this visit.</p>"
+        else:
+            follow_up_html = "<p class='empty'>No answers were recorded for this visit.</p>"
+
+        action_rows = "".join(
+            f"<tr><td>{_esc(action.get('action_required') or '—')}"
+            f"<div style='font-size:11px;color:#64748b;margin-top:2px'>From Q{_disp_q_num(item.get('question_number'))}</div></td>"
+            f"<td>{_esc(action.get('action_owner') or '—')}</td>"
+            f"<td>{_esc(action.get('action_timeframe') or '—')}</td>"
+            f"<td>{_esc(action.get('action_support_needed') or '—')}</td></tr>"
+            for item in survey_question_details
+            for action in (item.get("actions") or [])
+            if isinstance(action, dict) and any(
+                action.get(key) for key in ("action_required", "action_owner", "action_timeframe", "action_support_needed"))
         )
-        visit_rows_html += (
-            f'<tr>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px">{row.get("visit_date") or "—"}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px">{row.get("location_name") or "—"}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px">{row.get("visit_time") or "—"}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px">{row.get("staff_on_duty") or "—"}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;font-size:13px">{row.get("purpose_of_visit") or "—"}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9">{_status_badge(row.get("status"))}</td>'
-            f'<td style="padding:10px 12px;border-bottom:1px solid #f1f5f9;text-align:center">{avg_cell}</td>'
-            f'</tr>'
+        if action_rows:
+            follow_up_html += (
+                "<div class='sub-title'>Action points</div>"
+                "<table class='data'><thead><tr><th style='width:48%'>Action</th><th>Lead Owner</th><th>Timeframe</th>"
+                f"<th>Support Needed</th></tr></thead><tbody>{action_rows}</tbody></table>"
+            )
+        closing_comment = _text_answer("ms_final_comments")
+        if closing_comment:
+            follow_up_html += (
+                "<div class='sub-title'>Shopper's closing comment</div>"
+                f"<div class='intro-box'>{_esc(closing_comment)}</div>"
+            )
+        sections.append(_section(
+            "Points to Follow Up",
+            "Answers in the red band: 2 or below out of 5, 5 or below out of 10, or a standard answered No.",
+            follow_up_html,
+        ))
+
+        # ── Every answer ───────────────────────────────────────────────────
+        grouped_questions: dict[str, list[dict[str, Any]]] = {}
+        for row in survey_question_details:
+            grouped_questions.setdefault(str(row.get("category") or "Uncategorized"), []).append(row)
+        ordered_cats = [c for c in MYSTERY_CATEGORY_ORDER if c in grouped_questions] + [
+            c for c in grouped_questions if c not in MYSTERY_CATEGORY_ORDER]
+        answers_html = ""
+        for category in ordered_cats:
+            cat_desc = CATEGORY_DESCRIPTIONS.get(category, "")
+            q_rows = ""
+            for item in grouped_questions[category]:
+                answer_html, comment = _answer_badge(item), item.get("verbatim")
+                if item.get("question_key") == "ms_final_comments" and not comment:
+                    # Free text belongs in the wide comment column, not the narrow answer column.
+                    answer_html, comment = "—", item.get("answer_text")
+                q_rows += (
+                    f"<tr><td>{_question_label(item)}</td><td class='num'>{answer_html}</td>"
+                    f"<td style='color:#475569'>{_esc(comment or '—')}</td></tr>"
+                )
+            answers_html += (
+                "<div class='cat-block'>"
+                "<div class='cat-head'>"
+                f"<div style='font-size:14px;font-weight:700;color:#0f172a'>{_esc(category)}</div>"
+                + (f"<div style='font-size:12px;color:#64748b;margin-top:2px'>{_esc(cat_desc)}</div>" if cat_desc else "")
+                + "</div>"
+                "<table class='data'><thead><tr><th style='width:48%'>Question</th><th class='num'>Score / Answer</th>"
+                f"<th style='width:36%'>Verbatim / Comments</th></tr></thead><tbody>{q_rows}</tbody></table></div>"
+            )
+        if answers_html:
+            sections.append(_section("All Survey Answers", "Every question from the visit with the shopper's comments.", answers_html))
+    else:
+        sections.append(_section("Performance Summary", "Headline scores from Approved visits only.", kpi_html))
+
+        # ── Highest / lowest questions ─────────────────────────────────────
+        highlights = insights.get("question_highlights") or {}
+        if highlights.get("highest"):
+            def _highlight(title: str, items: list[dict[str, Any]]) -> str:
+                return (
+                    f"<div class='panel'><div class='sub-title' style='margin-top:0'>{title}</div><table class='data'><tbody>"
+                    + "".join(
+                        f"<tr><td>{_question_label(item)}</td><td class='num'>"
+                        f"{_badge(_fmt(item['average_score'], 2) + ' / 5', mystery_quality_level(item['average_score']))}</td></tr>"
+                        for item in items
+                    )
+                    + "</tbody></table></div>"
+                )
+
+            sections.append(_section(
+                "What Stands Out",
+                "The highest and lowest rated of the questions scored 1–5.",
+                "<div class='two-col'>" + _highlight("Highest rated", highlights["highest"])
+                + _highlight("Lowest rated", highlights["lowest"]) + "</div>",
+            ))
+
+        # ── Category scores ────────────────────────────────────────────────
+        category_scores = insights.get("category_scores") or []
+        if category_scores:
+            sections.append(_section(
+                "Score by Category",
+                "Average rating in each part of the visit. Categories keep their own scale, shown after each score.",
+                "<table class='bars'><tbody>" + "".join(
+                    _bar_row(
+                        _esc(row["category"]),
+                        row["average"] / row["score_max"] * 100,
+                        _mean_level(row["average"], row["score_min"], row["score_max"]),
+                        f"{_fmt(row['average'], 2)} / {_esc(row['score_max'])}",
+                        _plural(row["count"], "rating"),
+                    )
+                    for row in category_scores
+                ) + "</tbody></table>",
+            ))
+
+        # ── Yes/No standards and time ──────────────────────────────────────
+        def _distribution(title: str, rows: list[dict[str, Any]]) -> str:
+            if not rows:
+                return ""
+            return f"<div class='sub-title'>{title}</div><table class='bars'><tbody>" + "".join(
+                _bar_row(_esc(row["label"]), row["percent"], "neutral", f"{row['percent']:.0f}%", _plural(row["count"], "visit"))
+                for row in rows
+            ) + "</tbody></table>"
+
+        time_html = _distribution("Waiting time before being served", insights.get("waiting_time") or [])
+        time_html += _distribution("Time taken to complete the service", insights.get("service_completion") or [])
+        panels = []
+        if standards:
+            panels.append(
+                "<div class='panel'><div class='sub-title'>Standards met (answered Yes)</div><table class='bars'><tbody>"
+                + "".join(
+                    _bar_row(_question_label(item), item["yes_percent"], mystery_pass_rate_level(item["yes_percent"]),
+                             f"{item['yes_percent']:.0f}%", f"{item['yes_count']} of {item['total_count']}")
+                    for item in standards
+                )
+                + "</tbody></table></div>"
+            )
+        if time_html:
+            panels.append(f"<div class='panel'>{time_html}</div>")
+        if panels:
+            sections.append(_section(
+                "Service Standards and Speed",
+                "How often basic service standards were met, and how long customers waited.",
+                f"<div class='{'two-col' if len(panels) == 2 else ''}'>" + "".join(panels) + "</div>",
+            ))
+
+        # ── Locations and staff ────────────────────────────────────────────
+        def _csat_ranking(rows: list[dict[str, Any]], name_key: str) -> str:
+            ranked = sorted(rows, key=lambda row: (row["csat_average"] is None, -(row["csat_average"] or 0), row[name_key]))
+            return "<table class='bars'><tbody>" + "".join(
+                _bar_row(
+                    _esc(row[name_key]),
+                    (row["csat_average"] or 0) * 10,
+                    mystery_csat_level(row["csat_average"]),
+                    _fmt(row["csat_average"], 2),
+                    _plural(row["visits"], "visit"),
+                )
+                for row in ranked
+            ) + "</tbody></table>"
+
+        selected_analytics = (payload.get("analytics_selected") or {}).get("mystery_shopper") or {}
+        locations = selected_analytics.get("location_breakdown") or []
+        if len(locations) > 1:
+            # Analytics returns at most the 12 most visited locations; list them best score first.
+            sections.append(_section(
+                "Performance by Location",
+                "Average CSAT (out of 10) from Approved visits, highest first."
+                + (" Shows the 12 most visited locations." if len(locations) >= 12 else ""),
+                _csat_ranking(locations, "location_name"),
+            ))
+        staff = selected_analytics.get("staff_breakdown") or []
+        if len(staff) > 1:
+            # Analytics returns at most the 15 highest scoring names, so say when the list may be cut.
+            sections.append(_section(
+                "Performance by Staff on Duty",
+                "Average CSAT (out of 10) from Approved visits, highest first. "
+                "A score based on one or two visits is only an early indication."
+                + (" Shows the 15 highest scoring names." if len(staff) >= 15 else ""),
+                _csat_ranking(staff, "staff_name"),
+            ))
+
+        # ── Visit log ──────────────────────────────────────────────────────
+        visit_rows_html = "".join(
+            "<tr>"
+            + "".join(
+                f"<td>{_esc(row.get(key) or '—')}</td>"
+                for key in ("visit_date", "location_name", "visit_time", "staff_on_duty", "purpose_of_visit")
+            )
+            + f"<td>{_status_badge(row.get('status'))}</td>"
+            + "<td class='num'>"
+            + (_badge(_fmt(row["avg_score"], 2), mystery_overall_experience_level(row["avg_score"]))
+               if row.get("avg_score") is not None else '<span style="color:#94a3b8">—</span>')
+            + "</td></tr>"
+            for row in visit_details
         )
+        sections.append(_section(
+            "All Visits",
+            "Every visit in this report, across all statuses. The average score covers the satisfaction and recommendation "
+            "questions (0–10). Only <strong>Approved</strong> visits count towards the scores above.",
+            "<table class='data'><thead><tr><th>Date</th><th>Location</th><th>Time</th><th>Staff on Duty</th>"
+            "<th>Purpose of Visit</th><th>Status</th><th class='num'>Avg Score</th></tr></thead>"
+            f"<tbody>{visit_rows_html}</tbody></table>"
+            if visit_rows_html else "<p class='empty'>No visits found for the selected scope.</p>",
+        ))
 
     # ── CSS (plain string, no f-string so no brace escaping needed) ────────
     css = """
@@ -875,41 +1264,63 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-s
        background: #f1f5f9; padding: 24px; color: #0f172a; }
 .page { max-width: 1100px; margin: 0 auto; background: #fff;
         border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; }
-.hdr { background: #0b1f3a; color: #fff; padding: 24px 32px; }
+.hdr { background: #0b1f3a; color: #fff; padding: 20px 32px; }
 .hdr h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .hdr p { font-size: 13px; opacity: 0.75; margin-top: 4px; }
-.section { padding: 24px 32px; border-bottom: 1px solid #e2e8f0; }
+.section { padding: 18px 32px; border-bottom: 1px solid #e2e8f0; }
 .section:last-child { border-bottom: none; }
 .section-title { font-size: 16px; font-weight: 700; color: #0f172a; margin-bottom: 4px; }
 .section-sub { font-size: 13px; color: #64748b; margin-bottom: 14px; line-height: 1.5; }
+.sub-title { font-size: 13px; font-weight: 700; color: #0f172a; margin: 18px 0 8px; }
+.panel > .sub-title:first-child { margin-top: 0; }
 .intro-box { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px;
              padding: 14px 16px; font-size: 13px; color: #1e3a5f; line-height: 1.6; }
-th { background: #f8fafc; padding: 10px 12px; text-align: left; font-size: 11px;
+.notes { font-size: 12px; color: #64748b; line-height: 1.6; }
+.empty { font-size: 13px; color: #64748b; padding: 8px 0; }
+.kpi-grid { display: grid; gap: 10px; }
+.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 16px; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+.legend { margin-top: 12px; font-size: 12px; color: #475569; }
+.legend-item { display: inline-block; margin-right: 18px; }
+.legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+.cat-block + .cat-block { margin-top: 18px; }
+.cat-head { background: #f1f5f9; border-radius: 8px 8px 0 0; padding: 10px 14px; border-bottom: 2px solid #e2e8f0; }
+table { width: 100%; border-collapse: collapse; }
+th { background: #f8fafc; padding: 9px 12px; text-align: left; font-size: 11px;
      font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
      color: #64748b; border-bottom: 1px solid #e2e8f0; }
-.ftr { padding: 16px 32px; background: #f8fafc; font-size: 11px; color: #94a3b8; }
+.data td { padding: 7px 12px; font-size: 13px; line-height: 1.45; vertical-align: top;
+           border-bottom: 1px solid #f1f5f9; overflow-wrap: anywhere; }
+th.num, .data td.num { text-align: center; white-space: nowrap; }
+.bars td { padding: 6px 0; font-size: 13px; line-height: 1.4; vertical-align: middle; }
+.bar-label { width: 42%; padding-right: 16px !important; }
+.two-col .bar-label { width: 58%; }
+.two-col .bar-value { width: 46px; }
+.two-col .bar-note { width: 62px; }
+.bar-track { height: 8px; border-radius: 4px; background: #e2e8f0; }
+.bar-value { width: 84px; text-align: right; font-weight: 700; white-space: nowrap; }
+.bar-note { width: 84px; text-align: right; color: #64748b; font-size: 11px !important; white-space: nowrap; }
+.ftr { padding: 16px 32px; background: #f8fafc; font-size: 11px; color: #64748b; }
+/* Keep cards, rows and short blocks whole across PDF pages, and headings with their content. */
+.kpi-grid, .meta-grid, .two-col, .intro-box, .notes, .cat-head, .bars, .ftr, thead, tr { break-inside: avoid; }
+.section-title, .section-sub, .sub-title, .cat-head { break-after: avoid; }
+.ftr { break-before: avoid; }
+@media (max-width: 760px) { .two-col { grid-template-columns: 1fr; }
+                            .kpi-grid { grid-template-columns: 1fr 1fr !important; } }
 @media print { body { background: #fff; padding: 0; }
                .page { border: none; border-radius: 0; } }
 """
 
-    scoring_guide_html = (
-        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:12px">'
-        + ''.join(
-            f'<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:8px;background:{bg};border:1px solid #{bd}">'
-            f'<div style="width:14px;height:14px;border-radius:50%;background:#{clr};flex-shrink:0"></div>'
-            f'<div><div style="font-size:12px;font-weight:700;color:#{fg}">{label}</div>'
-            f'<div style="font-size:11px;color:#{fg};opacity:0.8">{desc}</div></div>'
-            f'</div>'
-            for label, desc, bg, fg, bd, clr in [
-                ("Good / Pass", "Performing well — keep it up.", "#f0fdf4", "14532d", "bbf7d0", "10b981"),
-                ("Needs Attention", "Room for improvement.", "#fffbeb", "78350f", "fde68a", "f59e0b"),
-                ("Poor / Fail", "Priority area — action needed.", "#fef2f2", "7f1d1d", "fecaca", "ef4444"),
-            ]
-        )
-        + '</div>'
+    notes_html = (
+        "<div class='notes'>"
+        "This report is built from mystery shopping visits to Cable &amp; Wireless Seychelles locations. On each visit a "
+        "mystery shopper rates the store, staff and service against a standard checklist. "
+        "Scores use Approved visits only. "
+        "Service Quality is the average of ratings declared on the 1–5 scale. "
+        "Overall Experience is the average of ratings declared on the 0–10 scale, including the recommendation rating "
+        "(not the NPS index). Incompatible scales are excluded."
+        "</div>"
     )
-
-    no_visits_html = '<p style="color:#94a3b8;font-size:13px;padding:16px 0">No visits found for the selected scope.</p>'
 
     return (
         "<!doctype html>\n<html lang='en'>\n<head>\n"
@@ -923,65 +1334,11 @@ th { background: #f8fafc; padding: 10px 12px; text-align: left; font-size: 11px;
         "<div class='hdr'>\n"
         f"<h1>Mystery Shopper Report &mdash; {report_type_label}</h1>\n"
         f"<p>Cable &amp; Wireless Seychelles &middot; {scope_label}</p>\n"
-        f"<p>Generated by {generated_by} &middot; {generated_date}</p>\n"
+        f"<p>Generated by {_esc(generated_by)} &middot; {generated_date}</p>\n"
         "</div>\n"
 
-        # About this report
-        "<div class='section'>\n"
-        "<div class='section-title'>About This Report</div>\n"
-        "<div class='section-sub'>What do the colours mean?</div>\n"
-        + scoring_guide_html +
-        "<div class='intro-box' style='margin-top:14px'>"
-        "This report was created from anonymous mystery shopping visits to Cable &amp; Wireless Seychelles locations. "
-        "During each visit, a trained mystery shopper evaluates the store, staff, and service using a standard checklist. "
-        "Service Quality uses ratings declared 1&ndash;5; Overall Experience uses ratings declared 0&ndash;10. Each question retains its own declared scale. "
-        "Yes/No questions check whether a specific standard was met."
-        "</div>\n"
-        "</div>\n"
-
-        # KPI Summary
-        "<div class='section'>\n"
-        "<div class='section-title'>Performance Summary</div>\n"
-        "<div class='section-sub'>"
-        "These headline numbers give a quick view of how well the mystery shopping visits performed. "
-        "Each number has a colour: green is good, yellow needs attention, and red needs urgent action."
-        "</div>\n"
-        + kpi_html +
-        "</div>\n"
-
-        # Single-visit detail OR visit table
-        + (
-            "<div class='section'>\n"
-            "<div class='section-title'>Visit Information &amp; Survey Answers</div>\n"
-            "<div class='section-sub'>"
-            "Full details for the selected mystery shopping visit, including all question scores and any comments left by the shopper."
-            "</div>\n"
-            + survey_detail_html +
-            "</div>\n"
-            if selected_visit_info and survey_detail_html else ""
-        )
-
-        + (
-            "<div class='section'>\n"
-            "<div class='section-title'>All Visits</div>\n"
-            "<div class='section-sub'>"
-            "A summary of every mystery shopping visit included in this report. "
-            "The average score reflects all scored questions across the visit. "
-            "Only visits marked as <strong>Approved</strong> are counted in KPI calculations."
-            "</div>\n"
-            + (
-                "<table style='width:100%;border-collapse:collapse'>"
-                "<thead><tr>"
-                "<th>Date</th><th>Location</th><th>Time</th><th>Staff on Duty</th>"
-                "<th>Purpose of Visit</th><th>Status</th><th style='text-align:center'>Avg Score</th>"
-                "</tr></thead>"
-                f"<tbody>{visit_rows_html}</tbody>"
-                "</table>"
-                if visit_rows_html else no_visits_html
-            )
-            + "</div>\n"
-            if not selected_visit_info or not survey_detail_html else ""
-        )
+        + "".join(sections)
+        + _section("About This Report", "How the scores are worked out.", notes_html)
 
         # Footer
         + "<div class='ftr'>"

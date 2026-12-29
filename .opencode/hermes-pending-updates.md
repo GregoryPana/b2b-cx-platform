@@ -1,5 +1,13 @@
 # Hermes Pending Updates
 
+## 2026-12-29 - Mystery Shopper report insights (Lifetime + Single Visit)
+- branch/commit: feature/mystery-report-insights (PR open, awaiting owner merge; samples accepted by owner); not merged, not deployed.
+- files: backend/app/api/mystery_shopper.py, backend/tests/analytics/test_mystery_report.py, docs/features/MYSTERY_REPORT_INSIGHTS.md
+- change: analytics highlights and staff ranking in the Lifetime/Date Range reports; comparison, follow-up list and reviewer action points in the Single Visit report; free text in the report now prints literally.
+- verification: analytics suite 867 passed; rest of backend 129 passed, 1 CRLF-only failure; frontend 6 failures = Windows baseline; PDFs reviewed with synthetic data. Not run against a real backend or email client.
+- flags: behaviour change (single visit cards, action points and staff ranking in emailable reports, both approved by owner 2026-12-29).
+- left alone: the owner's unrelated modified and untracked files.
+
 ## 2026-11-26 - Dashboard audit Round 3 closed
 - PRs J, K, L merged (#94, #95, #96); audit doc rows updated to Merged. Docs only; not deployed by this session.
 
