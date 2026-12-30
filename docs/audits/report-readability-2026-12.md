@@ -108,8 +108,8 @@ Summary line (open, completed, due within a month), then grouped by business wit
 | Step | Contents | Status |
 | ---- | -------- | ------ |
 | 1 | Shared report building blocks (`backend/app/core/report_layout.py`) taken from the Mystery Shopper report | Built with step 2; Mystery output unchanged |
-| 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Samples accepted by the owner 2026-12-30; Open (#101) |
-| 3 | Installation reports: A4, A8, A13, C1-C5, D1-D2 (`backend/app/api/installation_report.py`) | Samples accepted by the owner 2026-12-30; Open, merge after #101 |
+| 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Samples accepted by the owner 2026-12-30; Merged (#101); on staging 2026-12-30 (run 52728986801) |
+| 3 | Installation reports: A4, A8, A13, C1-C5, D1-D2 (`backend/app/api/installation_report.py`) | Samples accepted by the owner 2026-12-30; Merged (#102); on staging 2026-12-30 (run 52728986801) |
 
 ## Decisions
 
