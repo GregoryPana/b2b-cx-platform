@@ -12,7 +12,7 @@ Out of scope: B2B and Installation reports, the analytics page, the report build
 
 | Step | Contents | Status |
 | ---- | -------- | ------ |
-| 1 | Report payload `insights`, new layouts, escaping, tests | Open (PR from `feature/mystery-report-insights`) |
+| 1 | Report payload `insights`, new layouts, escaping, tests | Merged (#99) |
 
 ## What changed
 

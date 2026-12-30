@@ -298,9 +298,11 @@ class TestPDFReportDataCompleteness:
             html,
             pdf_text,
         )
-        # Timeline indicators (rendered as literal text in the HTML table).
-        assert "<1 month" in html
-        assert "<3 months" in html
+        # Timeline indicators are escaped in the HTML so that the reader sees them literally.
+        assert "&lt;1 month" in html
+        assert "&lt;3 months" in html
+        assert _norm("<1 month") in _norm(pdf_text)
+        assert _norm("<3 months") in _norm(pdf_text)
 
     def test_pdf_contains_business_breakdown(self):
         """PDF includes business-level breakdown."""

@@ -3275,7 +3275,7 @@ async def email_mystery_report(
 
     intro_text = request.message or "Please find the latest Mystery Shopper report below."
     message.attach(MIMEText(f"{intro_text}\n\nThis email contains an HTML report.", "plain"))
-    message.attach(MIMEText(f"<p>{intro_text}</p>{report_html}", "html"))
+    message.attach(MIMEText(f"<p>{html_lib.escape(intro_text)}</p>{report_html}", "html"))
 
     try:
         smtp_client_cls = smtplib.SMTP_SSL if smtp_use_ssl else smtplib.SMTP

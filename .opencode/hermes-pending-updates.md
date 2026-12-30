@@ -1,7 +1,15 @@
 # Hermes Pending Updates
 
+## 2026-12-29 - Report text rendering (B2B, Installation, Mystery Shopper)
+- branch/commit: fix/report-free-text-rendering (PR open, awaiting owner merge); not deployed. #99 (Mystery report insights) is merged, not deployed by this session.
+- change: one shared helper (`backend/app/core/report_html.py`) makes B2B and Installation report text print literally; report previews and PDF rendering treat reports as static documents; email intro text prints literally.
+- files: report_html.py, visits_dashboard.py, installation_surveys.py, mystery_shopper.py (email intro), pdf_reporter.py, DashboardPage.jsx and MysteryReportsSection.jsx (preview frames), tests.
+- failure and fix: `test_pdf_contains_action_points` expected a raw `<1 month` in the HTML; it now checks what the PDF displays.
+- verification: analytics suite 867 passed; rest of backend 145 passed, 1 CRLF-only failure; frontend 6 failures = Windows baseline; dashboard build ok; preview frame checked in Chromium. Not run against a real backend or email client.
+- decision (agent): layout and copy left unchanged; the B2B/Installation report redesign is a separate piece of work.
+
 ## 2026-12-29 - Mystery Shopper report insights (Lifetime + Single Visit)
-- branch/commit: feature/mystery-report-insights (PR open, awaiting owner merge; samples accepted by owner); not merged, not deployed.
+- branch/commit: feature/mystery-report-insights; Merged (#99), samples accepted by owner; not deployed by this session.
 - files: backend/app/api/mystery_shopper.py, backend/tests/analytics/test_mystery_report.py, docs/features/MYSTERY_REPORT_INSIGHTS.md
 - change: analytics highlights and staff ranking in the Lifetime/Date Range reports; comparison, follow-up list and reviewer action points in the Single Visit report; free text in the report now prints literally.
 - verification: analytics suite 867 passed; rest of backend 129 passed, 1 CRLF-only failure; frontend 6 failures = Windows baseline; PDFs reviewed with synthetic data. Not run against a real backend or email client.

@@ -40,7 +40,8 @@ def _render(html: str) -> bytes:
     with sync_playwright() as p:
         browser = p.chromium.launch(args=_CHROMIUM_ARGS)
         try:
-            page = browser.new_page()
+            # Reports are static HTML and CSS, so scripts are never needed.
+            page = browser.new_page(java_script_enabled=False)
             # The report HTML is fully self-contained (inline CSS + inline SVG),
             # so there are no network requests to wait on.
             page.set_content(html, wait_until="load")

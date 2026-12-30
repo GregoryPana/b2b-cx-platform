@@ -21,6 +21,7 @@ from ..core.auth.dependencies import INSTALL_ROLES, get_current_user, require_ro
 from ..core.auth.entra import AuthUser
 from ..core.database import get_db
 from ..core.db_inspect import has_column
+from ..core.report_html import escape_report_text
 from ..core.traffic_light import get_installation_metric_grade
 
 router = APIRouter(prefix="/installation", tags=["installation"])
@@ -1667,7 +1668,7 @@ def email_installation_report(
 
     intro_text = request.message or "Please find the installation assessment report below."
     text_part = MIMEText(f"{intro_text}\n\nThis email contains an HTML report. If you cannot view it, please open in an HTML-enabled email client.", "plain")
-    html_part = MIMEText(f"<p>{intro_text}</p>{report_html}", "html")
+    html_part = MIMEText(f"<p>{escape_report_text(intro_text)}</p>{report_html}", "html")
     message.attach(text_part)
     message.attach(html_part)
 
@@ -1726,6 +1727,8 @@ def export_installation_report_pdf(
 
 
 def render_installation_report_html(payload: dict, generated_by: str) -> str:
+    payload = escape_report_text(payload)
+    generated_by = escape_report_text(str(generated_by))
     summary = payload.get("summary", {})
     total_surveys = summary.get("total_surveys", 0)
     overall_avg = summary.get("overall_average_score")
