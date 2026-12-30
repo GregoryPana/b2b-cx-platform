@@ -118,14 +118,15 @@ def _survey_report_payload():
 def test_survey_report_html_highlights_required_context_without_business_id_or_q536():
     html = render_report_html(_survey_report_payload(), "CX Admin")
 
-    assert "Survey Date" in html
+    assert "Visit Date" in html
     assert "2026-06-10" in html
     assert "Business" in html
     assert "Acme Telecom Ltd" in html
     assert "Mary Executive" in html
     assert "Alice Surveyor, Bob Surveyor" in html
     assert "Action Points" in html
-    assert '<div class="label">Action Points</div><div class="context-value" style="color:#dc2626;">1</div>' in html
+    assert "Follow up on competitive offer" in html
+    assert "1 still open." in html
 
     assert "Business ID" not in html
     assert "Q536" not in html

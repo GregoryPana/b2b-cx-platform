@@ -107,9 +107,12 @@ def test_rendering_does_not_change_the_payload(name):
     assert payload == before  # the export endpoint also returns this payload as JSON
 
 
-def test_short_timeframes_keep_their_colour_and_text():
-    html = render_report_html(_with(B2B, "action_points"), "Admin")
-    assert 'rgba(239,68,68,0.08)">&lt;1 month<' in html
+def test_timeframes_keep_their_text_and_order():
+    payload = _with(B2B, "action_points")
+    payload["action_points"] = [{**ACTION, "action_timeframe": t} for t in (">6 months", "<3 months", "<1 month")]
+    html = render_report_html(payload, "Admin")
+    positions = [html.index(f">{t}<") for t in ("&lt;1 month", "&lt;3 months", "&gt;6 months")]
+    assert positions == sorted(positions)
 
 
 def test_ordinary_punctuation_is_readable():

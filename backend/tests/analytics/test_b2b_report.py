@@ -91,7 +91,10 @@ def test_date_report_window_filters_inventory_and_kpis(db, ns):
     assert {r["visit_id"] for r in result["visit_details"]} == {ns.v2, ns.v3}
     kpi = result["analytics_comparison"]
     assert kpi["nps"]["selected"] == 0.0           # [6, 9]
-    assert kpi["nps"]["overall"] is None           # overall comparison only on lifetime reports
+    assert kpi["nps"]["overall"] == 25.0           # all approved visits, all time
+    yes_no = {item["question_number"]: item for item in result["yes_no_comparison"]}
+    assert yes_no[4]["overall_yes_percent"] == 66.67  # v1 Yes, v2 Yes, v4 No
+    assert result["category_comparison"][0]["overall_average_score"] is not None
     assert kpi["csat"]["selected"] == 50.0         # q12 [8, 5]: one satisfied of two
 
 
@@ -190,3 +193,62 @@ def test_missing_survey_type_means_b2b_and_never_includes_mystery(db, ns):
     result = report(db, "lifetime", survey_type=None)
     assert result["summary"]["total_visits"] == 8
     assert result["filters"]["survey_type"] == "B2B"
+
+
+# ---------------------------------------------------------------- figures the report prints
+def test_business_and_day_averages_use_approved_ratings_only(db, ns):
+    result = report(db)
+    alpha = next(row for row in result["business_breakdown"] if row["business_id"] == ns.b1)
+    # Approved ratings v1 [10, 9, 8, 9] and v4 [8, 10, 10, 5, 7]: 76 / 9. The Draft visit's 0 is left out.
+    assert alpha["avg_score"] == 8.44
+    assert (alpha["visit_count"], alpha["approved_visit_count"]) == (4, 2)
+    days = {row["visit_date"]: row["avg_score"] for row in result["daily_breakdown"]}
+    assert days["2026-03-01"] == 9.0 and days["2026-03-25"] is None
+
+
+def test_scores_without_answers_are_empty_not_zero(db, ns):
+    kpi = report(db, "date", date_from="2020-01-01", date_to="2020-01-31")["analytics_comparison"]
+    assert {name: scores["selected"] for name, scores in kpi.items()} == dict.fromkeys(
+        ("nps", "csat", "relationship_score", "competitor_exposure"))
+    assert kpi["csat"]["overall"] == 75.0
+
+
+def test_every_yes_no_question_is_reported(db, ns):
+    # The list used to be picked by question number, which dropped a question once the numbering moved.
+    db.execute(text("UPDATE questions SET question_number = 10, order_index = 10 WHERE question_key = 'q06_regular_updates'"))
+    items = {item["question_key"]: item for item in report(db)["yes_no_comparison"]}
+    assert set(items) == {"q04_ae_business_understanding", "q06_regular_updates", "q16_other_provider_products"}
+    assert (items["q06_regular_updates"]["yes_count"], items["q06_regular_updates"]["total_count"]) == (1, 2)
+
+
+def test_single_visit_answers_carry_the_all_visit_average(db, ns):
+    answers = {row["question_key"]: row for row in report(db, "survey", visit_id=ns.v4)["survey_question_details"]}
+    assert answers["q12_overall_satisfaction"]["overall_average_score"] == 8.0  # [9, 8, 5, 10]
+    assert answers["q16_other_provider_products"]["overall_average_score"] is None
+
+
+def add_action(db, fx, visit, status):
+    db.execute(
+        text("""UPDATE b2b_visit_responses SET actions = jsonb_build_array(jsonb_build_object(
+                'action_required', CAST(:s AS text) || ' work', 'action_status', CAST(:s AS text)))
+                WHERE visit_id = CAST(:v AS uuid) AND question_id = :q"""),
+        {"v": visit, "q": fx.qid("q12_overall_satisfaction"), "s": status},
+    )
+
+
+@pytest.mark.parametrize("status", ["Outstanding", "In Progress", "Completed"])
+def test_action_points_report_filters_by_status(db, fx, ns, status):
+    for visit, value in ((ns.v1, "Outstanding"), (ns.v2, "In Progress"), (ns.v3, "Completed")):
+        add_action(db, fx, visit, value)
+    assert len(report(db, "action_points")["action_points"]) == 3
+    # The dashboard sends the chosen status in visit_id for this report type.
+    result = report(db, "action_points", visit_id=status)
+    assert [item["action_required"] for item in result["action_points"]] == [f"{status} work"]
+    assert result["action_points"][0]["question_score_max"] == 10
+    assert result["filters"]["action_status"] == status
+
+
+def test_action_points_report_rejects_an_unknown_status(db, ns):
+    with pytest.raises(HTTPException) as err:
+        report(db, "action_points", visit_id="Someday")
+    assert err.value.status_code == 400

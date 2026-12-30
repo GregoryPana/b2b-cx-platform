@@ -1,7 +1,15 @@
 # Hermes Pending Updates
 
+## 2026-12-29 - B2B report redesign
+- branch/commit: feature/b2b-report-redesign, built on #100 (merged); samples accepted by the owner 2026-12-30; PR open, awaiting owner merge; not deployed.
+- change: B2B Lifetime, Date Range, Single Visit and Action Points reports rebuilt to the Mystery Shopper report standard; wrong figures corrected (list in the audit doc, A1-A12).
+- files: backend/app/core/report_layout.py (new, shared), backend/app/api/b2b_report.py (new), visits_dashboard.py (payload; renderer moved out), mystery_shopper.py (uses shared layout, output identical), tests, docs/audits/report-readability-2026-12.md.
+- behaviour/data changes: business and day averages use Approved ratings only; ratings below 6 are now priority and 7 needs attention; export JSON gains fields, nothing renamed or removed; empty scores are null instead of 0; `yes_no_comparison` lists every Yes/No question; an unknown action status returns 400.
+- verification: backend suites pass except the CRLF-only failure; PDFs reviewed with synthetic data. Not run against a real backend or email client.
+- decision (owner, 2026-12-29): colour words, rating limits, Approved-only averages, Daily Analytics removed.
+
 ## 2026-12-29 - Report text rendering (B2B, Installation, Mystery Shopper)
-- branch/commit: fix/report-free-text-rendering (PR open, awaiting owner merge); not deployed. #99 (Mystery report insights) is merged, not deployed by this session.
+- branch/commit: fix/report-free-text-rendering; Merged (#100) 2026-12-30; not deployed by this session. #99 (Mystery report insights) is merged, not deployed by this session.
 - change: one shared helper (`backend/app/core/report_html.py`) makes B2B and Installation report text print literally; report previews and PDF rendering treat reports as static documents; email intro text prints literally.
 - files: report_html.py, visits_dashboard.py, installation_surveys.py, mystery_shopper.py (email intro), pdf_reporter.py, DashboardPage.jsx and MysteryReportsSection.jsx (preview frames), tests.
 - failure and fix: `test_pdf_contains_action_points` expected a raw `<1 month` in the HTML; it now checks what the PDF displays.

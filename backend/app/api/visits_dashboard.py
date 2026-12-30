@@ -10,7 +10,6 @@ from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from typing import Any, List, Dict, Optional
-import base64
 import html as html_lib
 import json
 import uuid
@@ -24,8 +23,6 @@ from ..core.database import get_db
 from ..core.auth.dependencies import get_current_user, require_roles, B2B_ROLES
 from ..core.answer_validity import require_valid_completion, require_visit_state, b2b_question_applicability_sql
 from ..core.models import User
-from ..core.report_html import escape_report_text
-from ..core.traffic_light import get_b2b_metric_grade
 from ..core.analytics_scope import (
     AnalyticsSchemaError,
     AnalyticsScopeError,
@@ -34,6 +31,7 @@ from ..core.analytics_scope import (
     resolve_module_scope,
     visit_belongs_to_scope,
 )
+from .b2b_report import render_report_html
 from ..routers.analytics import get_comprehensive_analytics, get_question_averages, get_yes_no_question_analytics
 
 logger = logging.getLogger(__name__)
@@ -514,6 +512,7 @@ def fetch_dashboard_actions(
                 q.id as question_id,
                 {question_number_col} as question_number,
                 q.question_text,
+                q.score_max,
                 r.score,
                 r.answer_text,
                 r.verbatim,
@@ -554,6 +553,7 @@ def fetch_dashboard_actions(
                 q.id as question_id,
                 {question_number_col} as question_number,
                 q.question_text,
+                q.score_max,
                 r.score,
                 r.answer_text,
                 r.verbatim,
@@ -605,6 +605,7 @@ def fetch_dashboard_actions(
             "question_number": row.get("question_number"),
             "question_text": row["question_text"],
             "question_score": row.get("score"),
+            "question_score_max": row.get("score_max"),
             "question_answer": row.get("answer_text"),
             "question_verbatim": row.get("verbatim"),
             "action_index": int(row.get("action_index") or 0),
@@ -1296,6 +1297,11 @@ def build_report_payload(
     effective_date_from = date_from
     effective_date_to = date_to
     effective_visit_id = visit_id
+    action_status_filter = None
+    if normalized_report_type == "action_points":
+        if visit_id and visit_id not in ACTION_STATUS_OPTIONS:
+            raise HTTPException(status_code=400, detail="Invalid status. Use Outstanding, In Progress, or Completed")
+        action_status_filter, effective_visit_id = visit_id or None, None
 
     if normalized_report_type == "survey":
         if not effective_visit_id:
@@ -1350,7 +1356,8 @@ def build_report_payload(
                 WHEN q.input_type = 'text' THEN length(trim(COALESCE(r.answer_text, ''), ' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13))) > 0 ELSE false END) THEN 1 ELSE 0 END) AS mandatory_answered_count,
                 (SELECT COUNT(*) FROM questions q2 WHERE q2.is_mandatory = true
                     AND (q2.survey_type_id = v.survey_type_id OR q2.survey_type_id IS NULL)
-                    AND {b2b_question_applicability_sql(question_alias='q2', response_table=response_table)}) AS mandatory_total_count
+                    AND {b2b_question_applicability_sql(question_alias='q2', response_table=response_table)}) AS mandatory_total_count,
+                COUNT(CASE WHEN q.id IS NOT NULL THEN r.score END) AS score_count
             FROM visits v
             JOIN businesses b ON b.id = v.business_id
             LEFT JOIN {response_table} r ON r.visit_id = v.id
@@ -1378,12 +1385,16 @@ def build_report_payload(
         mandatory_answered = int(row[7] or 0)
         mandatory_total = int(row[8] or 0)
         status_value = row[2] or "Draft"
+        # Averages by day and by business follow the headline scores: ratings from Approved visits only.
+        is_approved = status_value == "Approved"
+        rating_count = int(row[9] or 0) if is_approved and avg_score is not None else 0
 
         visits.append(
             {
                 "visit_id": str(row[0]),
                 "visit_date": visit_date,
                 "status": status_value,
+                "counts_in_kpis": is_approved,
                 "business_id": row[3],
                 "business_name": row[4],
                 "response_count": response_count,
@@ -1410,9 +1421,9 @@ def build_report_payload(
             }
         daily_map[visit_date]["visit_count"] += 1
         daily_map[visit_date]["response_count"] += response_count
-        if avg_score is not None and response_count > 0:
-            daily_map[visit_date]["weighted_score_sum"] += avg_score * response_count
-            daily_map[visit_date]["weighted_score_count"] += response_count
+        if rating_count:
+            daily_map[visit_date]["weighted_score_sum"] += avg_score * rating_count
+            daily_map[visit_date]["weighted_score_count"] += rating_count
 
         if row[3] not in business_map:
             business_map[row[3]] = {
@@ -1428,9 +1439,9 @@ def build_report_payload(
         business_map[row[3]]["visit_count"] += 1
         business_map[row[3]]["response_count"] += response_count
         business_map[row[3]]["status_counts"][status_value] = business_map[row[3]]["status_counts"].get(status_value, 0) + 1
-        if avg_score is not None and response_count > 0:
-            business_map[row[3]]["weighted_score_sum"] += avg_score * response_count
-            business_map[row[3]]["weighted_score_count"] += response_count
+        if rating_count:
+            business_map[row[3]]["weighted_score_sum"] += avg_score * rating_count
+            business_map[row[3]]["weighted_score_count"] += rating_count
 
     daily_breakdown = []
     for day in sorted(daily_map.keys(), reverse=True):
@@ -1458,6 +1469,7 @@ def build_report_payload(
                 "business_name": business["business_name"],
                 "visit_count": business["visit_count"],
                 "response_count": business["response_count"],
+                "approved_visit_count": business["status_counts"].get("Approved", 0),
                 "avg_score": avg_score,
                 "latest_visit_date": business["latest_visit_date"],
                 "status_counts": business["status_counts"],
@@ -1470,104 +1482,51 @@ def build_report_payload(
 
     report_survey_type = "B2B"
     filtered_business_ids = str(effective_business_id) if effective_business_id is not None else None
-    include_overall_comparison = normalized_report_type == "lifetime"
+    selected_scope = {
+        "business_ids": filtered_business_ids,
+        "date_from": effective_date_from,
+        "date_to": effective_date_to,
+        "visit_id": effective_visit_id,
+    }
+    include_overall_comparison = normalized_report_type != "action_points"
 
-    try:
-        filtered_analytics = get_comprehensive_analytics(
-            survey_type=report_survey_type,
-            business_ids=filtered_business_ids,
-            date_from=effective_date_from,
-            date_to=effective_date_to,
-            visit_id=effective_visit_id,
-            db=db,
-        )
-    except Exception:
-        filtered_analytics = {}
+    def load_analytics(loader, empty: dict) -> tuple[dict, dict]:
+        """The same analytics for this report's scope and for all approved visits of all time."""
+        def run(**scope) -> dict:
+            try:
+                return loader(survey_type=report_survey_type, db=db, **scope)
+            except Exception:
+                logger.exception("B2B report: %s failed", loader.__name__)
+                return empty
 
-    overall_analytics = {}
-    if include_overall_comparison:
-        try:
-            overall_analytics = get_comprehensive_analytics(
-                survey_type=report_survey_type,
-                business_ids=None,
-                date_from=None,
-                date_to=None,
-                db=db,
-            )
-        except Exception:
-            overall_analytics = {}
+        selected = run(**selected_scope)
+        if not include_overall_comparison:
+            return selected, empty
+        return selected, run() if any(selected_scope.values()) else selected
 
-    try:
-        filtered_yes_no = get_yes_no_question_analytics(
-            survey_type=report_survey_type,
-            business_ids=filtered_business_ids,
-            date_from=effective_date_from,
-            date_to=effective_date_to,
-            visit_id=effective_visit_id,
-            db=db,
-        )
-    except Exception:
-        filtered_yes_no = {"items": []}
+    filtered_analytics, overall_analytics = load_analytics(get_comprehensive_analytics, {})
+    filtered_yes_no, overall_yes_no = load_analytics(get_yes_no_question_analytics, {"items": []})
+    selected_question_averages, overall_question_averages = load_analytics(get_question_averages, {"items": []})
+    overall_average_by_question = {
+        item["question_id"]: item["average_score"] for item in overall_question_averages.get("items") or []
+    }
 
-    overall_yes_no = {"items": []}
-    if include_overall_comparison:
-        try:
-            overall_yes_no = get_yes_no_question_analytics(
-                survey_type=report_survey_type,
-                business_ids=None,
-                date_from=None,
-                date_to=None,
-                db=db,
-            )
-        except Exception:
-            overall_yes_no = {"items": []}
-
-    try:
-        selected_question_averages = get_question_averages(
-            survey_type=report_survey_type,
-            business_ids=filtered_business_ids,
-            date_from=effective_date_from,
-            date_to=effective_date_to,
-            visit_id=effective_visit_id,
-            db=db,
-        )
-    except Exception:
-        selected_question_averages = {"items": []}
-
-    overall_question_averages = {"items": []}
-    if include_overall_comparison:
-        try:
-            overall_question_averages = get_question_averages(
-                survey_type=report_survey_type,
-                business_ids=None,
-                date_from=None,
-                date_to=None,
-                db=db,
-            )
-        except Exception:
-            overall_question_averages = {"items": []}
-
-    filtered_yes_no_items = list(filtered_yes_no.get("items") or [])
-    overall_yes_no_by_question = {int(item.get("question_number") or item.get("question_id") or 0): item for item in list(overall_yes_no.get("items") or [])}
-    priority_yes_no_questions = {4, 6, 9, 16, 18}
-    focused_yes_no = [
-        item for item in filtered_yes_no_items if int(item.get("question_number") or item.get("question_id") or 0) in priority_yes_no_questions
-    ]
-    if not focused_yes_no:
-        focused_yes_no = filtered_yes_no_items[:6]
-
+    overall_yes_no_by_question = {item["question_id"]: item for item in overall_yes_no.get("items") or []}
     yes_no_comparison = []
-    for item in focused_yes_no:
-        qn = int(item.get("question_number") or item.get("question_id") or 0)
-        overall_item = overall_yes_no_by_question.get(qn, {})
+    for item in filtered_yes_no.get("items") or []:
+        overall_item = overall_yes_no_by_question.get(item["question_id"], {})
         yes_no_comparison.append(
             {
-                "question_number": qn,
+                "question_number": int(item.get("question_number") or item.get("question_id") or 0),
+                "question_key": item.get("question_key"),
                 "question_text": item.get("question_text") or "--",
+                "yes_count": item.get("yes_count"),
+                "no_count": item.get("no_count"),
+                "total_count": item.get("total_count"),
                 "filtered_yes_percent": float(item.get("yes_percent") or 0.0),
                 "filtered_no_percent": float(item.get("no_percent") or 0.0),
-                "overall_yes_percent": float(overall_item.get("yes_percent") or 0.0) if include_overall_comparison else None,
-                "overall_no_percent": float(overall_item.get("no_percent") or 0.0) if include_overall_comparison else None,
+                "overall_yes_percent": overall_item.get("yes_percent"),
+                "overall_no_percent": overall_item.get("no_percent"),
             }
         )
 
@@ -1597,6 +1556,7 @@ def build_report_payload(
                     "question_number": item.get("question_number"),
                     "question_text": item.get("question_text"),
                     "average_score": average_score,
+                    "overall_average_score": overall_average_by_question.get(item.get("question_id")),
                     "response_count": response_count,
                     "score_min": item.get("score_min"),
                     "score_max": item.get("score_max"),
@@ -1640,23 +1600,19 @@ def build_report_payload(
             }
         )
 
+    def headline(analytics: dict, group: str, value_key: str, count_key: str):
+        """A headline score, or None when nothing was answered (analytics reports 0 for an empty scope)."""
+        metric = analytics.get(group) or {}
+        return metric.get(value_key) if metric.get(count_key) else None
+
     kpi_comparison = {
-        "nps": {
-            "selected": (filtered_analytics.get("nps") or {}).get("nps"),
-            "overall": (overall_analytics.get("nps") or {}).get("nps"),
-        },
-        "csat": {
-            "selected": (filtered_analytics.get("customer_satisfaction") or {}).get("csat_score"),
-            "overall": (overall_analytics.get("customer_satisfaction") or {}).get("csat_score"),
-        },
-        "relationship_score": {
-            "selected": (filtered_analytics.get("relationship_score") or {}).get("score"),
-            "overall": (overall_analytics.get("relationship_score") or {}).get("score"),
-        },
-        "competitor_exposure": {
-            "selected": (filtered_analytics.get("competitive_exposure") or {}).get("exposure_rate"),
-            "overall": (overall_analytics.get("competitive_exposure") or {}).get("exposure_rate"),
-        },
+        name: {"selected": headline(filtered_analytics, *source), "overall": headline(overall_analytics, *source)}
+        for name, source in {
+            "nps": ("nps", "nps", "total_responses"),
+            "csat": ("customer_satisfaction", "csat_score", "response_count"),
+            "relationship_score": ("relationship_score", "score", "questions_answered"),
+            "competitor_exposure": ("competitive_exposure", "exposure_rate", "total_accounts"),
+        }.items()
     }
 
     selected_actions = fetch_dashboard_actions(
@@ -1668,12 +1624,6 @@ def build_report_payload(
         action_status=None,
         business_id=effective_business_id,
     )
-
-    # For action_points report, visit_id carries the status filter (Outstanding/In Progress/Completed)
-    action_status_filter = None
-    if normalized_report_type == "action_points" and effective_visit_id and effective_visit_id in {"Outstanding", "Completed"}:
-        action_status_filter = effective_visit_id
-        effective_visit_id = None  # Clear so it's not used as a visit filter
 
     if effective_date_from or effective_date_to or effective_visit_id or action_status_filter:
         filtered_actions = []
@@ -1748,7 +1698,7 @@ def build_report_payload(
         has_question_number = has_column(db, "questions", "question_number")
         has_question_order = has_column(db, "questions", "order_index")
         question_number_col = "q.question_number" if has_question_number else ("q.order_index" if has_question_order else "q.id")
-        question_order_col = question_number_col
+        question_key_col = "q.question_key" if has_column(db, "questions", "question_key") else "NULL"
         if response_table == "b2b_visit_responses":
             # Defensive dedup: legacy visits (created before the UNIQUE
             # (visit_id, question_id) constraint of migration 20260710_000029)
@@ -1762,6 +1712,7 @@ def build_report_payload(
                         SELECT DISTINCT ON (q.id)
                             q.id as question_id,
                             {question_number_col} as question_number,
+                            {question_key_col} as question_key,
                             q.category,
                             q.question_text,
                             q.input_type,
@@ -1796,12 +1747,14 @@ def build_report_payload(
                     {
                         "question_id": row["question_id"],
                         "question_number": row["question_number"],
+                        "question_key": row["question_key"],
                         "category": row["category"] or "Uncategorized",
                         "question_text": row["question_text"],
                         "input_type": row["input_type"],
                         "score_min": row["score_min"],
                         "score_max": row["score_max"],
                         "score": row["score"],
+                        "overall_average_score": overall_average_by_question.get(row["question_id"]),
                         "answer_text": row["answer_text"],
                         "verbatim": row["verbatim"],
                         "actions": raw_actions if isinstance(raw_actions, list) else [],
@@ -1814,6 +1767,7 @@ def build_report_payload(
             "survey_type": report_survey_type,
             "business_id": effective_business_id,
             "visit_id": effective_visit_id,
+            "action_status": action_status_filter,
             "report_date": report_date,
             "date_from": effective_date_from,
             "date_to": effective_date_to,
@@ -1840,862 +1794,6 @@ def build_report_payload(
         "visit_details": visits,
         "pending_visits": _fetch_pending_visits(db, report_survey_type) if normalized_report_type == "lifetime" else [],
     }
-
-
-def _linked_question_label(item: dict) -> str:
-    """Build a 'Q{number}: {full question text}' reference for an action point.
-
-    Falls back gracefully when only the number or only the text is available.
-    Expects payload text already escaped by ``escape_report_text``.
-    """
-    q_num = item.get("question_number")
-    q_text = item.get("question_text") or ""
-    if q_num and q_text:
-        label = f"Q{q_num}: {q_text}"
-    elif q_num:
-        label = f"Q{q_num}"
-    elif q_text:
-        label = q_text
-    else:
-        label = "--"
-    return label
-
-
-def _answer_display_for_action(item: dict) -> str:
-    score = item.get("question_score")
-    answer = item.get("question_answer")
-    if score is not None:
-        return f"{score}/5"
-    if answer:
-        return str(answer)
-    return "--"
-
-
-def render_report_html(payload: dict, generated_by: str) -> str:
-    payload = escape_report_text(payload)
-    generated_by = html_lib.escape(str(generated_by))
-    summary = payload.get("summary", {})
-    filters = payload.get("filters", {})
-    report_type = str(filters.get("report_type") or "lifetime")
-    include_overall = report_type not in {"lifetime", "action_points"}
-    is_single_visit = summary.get("is_single_visit", False)
-    single_scores = payload.get("single_visit_scores") or {}
-    comparison = payload.get("analytics_comparison", {})
-    yes_no_comparison = payload.get("yes_no_comparison", [])
-    category_comparison = payload.get("category_comparison", [])
-    action_points = payload.get("action_points", [])
-    daily_rows = payload.get("daily_breakdown", [])
-    business_rows = payload.get("business_breakdown", [])
-    visit_rows = payload.get("visit_details", [])
-    selected_visit_info = payload.get("selected_visit_info") or {}
-
-    def format_metric(value, suffix: str = ""):
-        if value is None:
-            return "--"
-        try:
-            return f"{float(value):.1f}{suffix}"
-        except Exception:
-            return f"{value}{suffix}"
-
-    def format_metric_html(metric: str, value, suffix: str = ""):
-        grade = get_b2b_metric_grade(metric, value)
-        return f"<span style='color:{grade['text']};font-weight:700'>{format_metric(value, suffix)}</span>"
-
-    def render_kpi_card(metric: str, label: str, value, *, suffix: str = "", icon_html: str = "") -> str:
-        grade = get_b2b_metric_grade(metric, value)
-        icon_block = f"<div style='display:flex;align-items:center;gap:6px;margin-bottom:4px;color:{grade['accent']};'>{icon_html}</div>" if icon_html else ""
-        return (
-            f"<div class='card kpi-card' style='border-color:{grade['border']};background:{grade['background']};border-left:8px solid {grade['accent']};'>"
-            f"{icon_block}"
-            f"<div style='display:flex;align-items:flex-start;justify-content:space-between;gap:8px;'>"
-            f"<div class='label' style='color:{grade['muted_text']}'>{label}</div>"
-            f"<span class='kpi-pill' style='border-color:{grade['accent']};color:{grade['badge_text']};background:{grade['accent']};'>{grade['label']}</span>"
-            f"</div>"
-            f"<div class='value' style='color:{grade['text']}'>{format_metric(value, suffix)}</div>"
-            f"</div>"
-        )
-
-    if report_type == "action_points":
-        from collections import OrderedDict
-        from itertools import groupby
-
-        _ap_cw_logo = '<svg width="44" height="44" viewBox="0 0 44 44" xmlns="http://www.w3.org/2000/svg"><circle cx="22" cy="22" r="20" fill="#0056A1"/><text x="22" y="16" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700" font-family="sans-serif">CW</text><text x="22" y="30" text-anchor="middle" fill="#ffffff" font-size="7" font-weight="500" font-family="sans-serif">SCX</text></svg>'
-
-        def _timeline_color(tf: str | None) -> str:
-            t = html_lib.unescape(tf or "").strip()
-            if t == "<1 month":
-                return "rgba(239,68,68,0.08)"
-            if t == "<3 months":
-                return "rgba(249,115,22,0.08)"
-            if t == "<6 months":
-                return "rgba(234,179,8,0.08)"
-            if t == ">6 months":
-                return "rgba(34,197,94,0.06)"
-            return "transparent"
-
-        _answer_display = _answer_display_for_action
-
-        outstanding = [a for a in action_points if a.get("action_status") != "Completed"]
-        completed = [a for a in action_points if a.get("action_status") == "Completed"]
-
-        def _build_section(items: list[dict], section_id: str) -> str:
-            if not items:
-                return '<p class="label">No action points in this section.</p>'
-            sorted_items = sorted(items, key=lambda x: (x.get("business_name") or "", x.get("visit_date") or "", x.get("action_timeframe") or ""))
-            groups = groupby(sorted_items, key=lambda x: x.get("business_name") or "--")
-            sections: list[str] = []
-            for biz_name, biz_group in groups:
-                biz_items = list(biz_group)
-                survey_groups = groupby(biz_items, key=lambda x: x.get("visit_date") or "--")
-                rows: list[str] = []
-                group_idx = 0
-                for survey_date, survey_items in survey_groups:
-                    group_idx += 1
-                    bg = "#f8fafc" if group_idx % 2 == 1 else "#ffffff"
-                    for item in survey_items:
-                        tf = item.get("action_timeframe") or "--"
-                        tf_bg = _timeline_color(tf)
-                        rows.append(
-                            f'<tr style="background:{bg}">'
-                            f'<td>{item.get("visit_date") or "--"}</td>'
-                            f'<td>{item.get("action_required") or "--"}</td>'
-                            f'<td>{item.get("action_owner") or "--"}</td>'
-                            f'<td style="background:{tf_bg}">{tf}</td>'
-                            f'<td>{item.get("action_support_needed") or "--"}</td>'
-                            f'<td>{item.get("action_comments") or "--"}</td>'
-                            f'<td>{_linked_question_label(item)}</td>'
-                            f'<td>{_answer_display(item)}</td>'
-                            f'<td>{item.get("question_verbatim") or "--"}</td>'
-                            f'</tr>'
-                        )
-                sections.append(
-                    f'<tr><td colspan="9" style="background:#f1f5f9;font-weight:600;padding:10px 12px;color:#0f172a;">{biz_name} ({len(biz_items)} action point{"s" if len(biz_items) != 1 else ""})</td></tr>'
-                    + "".join(rows)
-                )
-            return f'''<div class="table-wrap"><table>
-                <thead><tr><th>Survey Date</th><th>Action Point</th><th>Lead Owner</th><th>Timeline</th><th>Support Needed</th><th>Comments</th><th>Linked Question</th><th>Answer</th><th>Verbatim / Comments</th></tr></thead>
-                <tbody>{"".join(sections)}</tbody>
-            </table></div>'''
-
-        outstanding_html = _build_section(outstanding, "outstanding")
-        completed_html = _build_section(completed, "completed")
-
-        filters = payload.get("filters", {})
-        return f"""<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <title>CWSCX Action Points Report</title>
-  <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 24px; color: #0f172a; background:#f8fafc; line-height: 1.5; -webkit-text-size-adjust: 100%; overflow-x: hidden; }}
-    .page {{ max-width: 1200px; margin: 0 auto; background:#ffffff; border:1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-sizing: border-box; }}
-    h1 {{ font-size: 26px; line-height: 1.2; margin: 0 0 10px; color: #0b1220; }}
-    h2 {{ font-size: 19px; line-height: 1.3; margin: 30px 0 10px; color: #0f172a; }}
-    h3 {{ font-size: 16px; line-height: 1.3; margin: 20px 0 8px; color: #334155; }}
-    p {{ margin: 4px 0; color: #475569; }}
-    .label {{ font-size: 12px; color: #64748b; font-weight: 500; }}
-    table {{ width: 100%; border-collapse: collapse; margin-top: 10px; word-wrap: break-word; }}
-    th, td {{ border: 1px solid #e5e7eb; padding: 10px 12px; font-size: 13px; text-align: left; color: #334155; }}
-    th {{ background: #f1f5f9; font-weight: 600; color: #1e293b; }}
-    .table-wrap {{ overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; border: 1px solid #e5e7eb; border-radius: 6px; }}
-    .table-wrap table {{ margin-top: 0; border: none; }}
-    .table-wrap th {{ border-top: none; }}
-    .table-wrap th:first-child {{ border-left: none; }}
-    .table-wrap td:first-child {{ border-left: none; }}
-    .table-wrap th:last-child {{ border-right: none; }}
-    .table-wrap td:last-child {{ border-right: none; }}
-    @media (max-width: 900px) {{
-      body {{ margin: 8px; padding: 0; }}
-      .page {{ padding: 16px; }}
-      h1 {{ font-size: 22px; }}
-      h2 {{ font-size: 17px; }}
-      th, td {{ font-size: 12px; padding: 8px 10px; }}
-    }}
-  </style>
-</head>
-<body>
-  <div class="page">
-  <div style="display:flex;align-items:center;gap:16px;margin-bottom:16px;border-bottom:3px solid #0056A1;padding-bottom:14px;">
-    {_ap_cw_logo}
-    <div>
-      <h1 style="margin:0;">Cable &amp; Wireless — Action Points Report</h1>
-      <p style="margin:2px 0 0;color:#64748b;font-size:13px;">Generated by: {generated_by}</p>
-    </div>
-  </div>
-  <p>Survey Type: {filters.get('survey_type') or 'B2B'} | Date Range: {filters.get('date_from') or 'Any'} to {filters.get('date_to') or 'Any'} | Business: {filters.get('business_id') or 'All'}</p>
-
-  <h2>Outstanding Action Points ({len(outstanding)})</h2>
-  {outstanding_html}
-
-  <h2>Completed Action Points ({len(completed)})</h2>
-  {completed_html}
-
-  </div>
-</body>
-</html>"""
-    def svg_pie_chart(values: list[float], colors: list[str], size: int = 120) -> str:
-        """Generate an inline SVG pie chart — compatible with all email clients."""
-        import math as _m
-        total = sum(max(float(v or 0.0), 0.0) for v in values)
-        cx = cy = size / 2
-        r = size / 2 - 2
-        if total <= 0:
-            return (
-                f'<svg width="{size}" height="{size}" viewBox="0 0 {size} {size}" '
-                f'style="display:block" xmlns="http://www.w3.org/2000/svg">'
-                f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="#e5e7eb"/>'
-                f'<circle cx="{cx}" cy="{cy}" r="{r * 0.55}" fill="#ffffff"/></svg>'
-            )
-        slices: list[tuple[float, str]] = []
-        for value, color in zip(values, colors):
-            pct = max(float(value or 0.0), 0.0) / total
-            if pct > 0:
-                slices.append((pct, color))
-        if not slices:
-            return (
-                f'<svg width="{size}" height="{size}" viewBox="0 0 {size} {size}" '
-                f'style="display:block" xmlns="http://www.w3.org/2000/svg">'
-                f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="#e5e7eb"/>'
-                f'<circle cx="{cx}" cy="{cy}" r="{r * 0.55}" fill="#ffffff"/></svg>'
-            )
-        paths: list[str] = []
-        angle = -_m.pi / 2
-        for pct, color in slices:
-            end = angle + 2 * _m.pi * pct
-            large = 1 if (end - angle) > _m.pi else 0
-            x1 = cx + r * _m.cos(angle)
-            y1 = cy + r * _m.sin(angle)
-            x2 = cx + r * _m.cos(end)
-            y2 = cy + r * _m.sin(end)
-            d = f"M{cx},{cy} L{x1:.2f},{y1:.2f} A{r},{r} 0 {large},1 {x2:.2f},{y2:.2f} Z"
-            paths.append(f'<path d="{d}" fill="{color}"/>')
-            angle = end
-        hole = r * 0.55
-        return (
-            f'<svg width="{size}" height="{size}" viewBox="0 0 {size} {size}" '
-            f'style="display:block" xmlns="http://www.w3.org/2000/svg">'
-            + "".join(paths)
-            + f'<circle cx="{cx}" cy="{cy}" r="{hole}" fill="#ffffff"/></svg>'
-        )
-
-    status_counts = summary.get("status_counts", {}) or {}
-    status_total = sum(int(value or 0) for value in status_counts.values()) or 1
-    status_palette = {
-        "Approved": "#22c55e",
-        "Pending": "#f59e0b",
-        "Needs Changes": "#f97316",
-        "Rejected": "#ef4444",
-        "Draft": "#94a3b8",
-    }
-
-    status_bars = "".join(
-        (
-            f"<div class='bar-row'><div class='bar-label'>{name}</div>"
-            f"<div class='bar-track'><div class='bar-fill' style='width:{round((int(count or 0) / status_total) * 100, 1)}%;"
-            f"background:{status_palette.get(name, '#6b7280')}'></div></div>"
-            f"<div class='bar-value'>{int(count or 0)}</div></div>"
-        )
-        for name, count in status_counts.items()
-    )
-
-    top_business = business_rows[:6]
-    max_business_responses = max([int(row.get("visit_count") or 0) for row in top_business], default=1)
-    business_bars = "".join(
-        (
-            f"<div class='bar-row'><div class='bar-label'>{row.get('business_name') or '--'}</div>"
-            f"<div class='bar-track'><div class='bar-fill' style='width:{round((int(row.get('visit_count') or 0) / max_business_responses) * 100, 1)}%;background:#3b82f6'></div></div>"
-            f"<div class='bar-value'>{int(row.get('visit_count') or 0)}</div></div>"
-        )
-        for row in top_business
-    )
-
-    if is_single_visit:
-        yes_no_cards = "".join(
-            (
-                f"<div class='card'><div class='label'>Q{int(item.get('question_number') or 0)} Yes/No</div>"
-                f"<p style='margin:6px 0 10px; font-size:12px; color:#475569'>{item.get('question_text') or '--'}</p>"
-                f"<div style='margin:4px 0;'><span style='font-size:14px; font-weight:700; color:{'#22c55e' if float(item.get('filtered_yes_percent') or 0.0) >= 50.0 else '#ef4444'}'>{'Yes' if float(item.get('filtered_yes_percent') or 0.0) >= 50.0 else 'No'}</span></div>"
-                + f"</div>"
-            )
-            for item in yes_no_comparison
-        )
-    else:
-        yes_no_cards = "".join(
-            (
-                f"<div class='card'><div class='label'>Q{int(item.get('question_number') or 0)} Yes/No</div>"
-                f"<p style='margin:6px 0 10px; font-size:12px; color:#475569'>{item.get('question_text') or '--'}</p>"
-                f"<div class='bar-row'><div class='bar-label'>Selected: Yes</div><div class='bar-track'><div class='bar-fill' style='width:{min(max(float(item.get('filtered_yes_percent') or 0.0), 0.0), 100.0)}%; background:#22c55e'></div></div><div class='bar-value'>{float(item.get('filtered_yes_percent') or 0.0):.1f}%</div></div>"
-                + (
-                    f"<div class='bar-row'><div class='bar-label'>Overall: Yes</div><div class='bar-track'><div class='bar-fill' style='width:{min(max(float(item.get('overall_yes_percent') or 0.0), 0.0), 100.0)}%; background:#6366f1'></div></div><div class='bar-value'>{float(item.get('overall_yes_percent') or 0.0):.1f}%</div></div>"
-                    if include_overall
-                    else ""
-                )
-                + f"</div>"
-            )
-            for item in yes_no_comparison
-        )
-
-    category_rows = "".join(
-        (
-            f"<tr><td>{row.get('category') or '--'}</td>"
-            f"<td>{format_metric(row.get('selected_average_score'))}</td>"
-            + (
-                f"<td>{format_metric(row.get('overall_average_score'))}</td>"
-                f"<td>{format_metric(row.get('delta'))}</td>"
-                if include_overall
-                else ""
-            )
-            + "</tr>"
-        )
-        for row in category_comparison
-    )
-
-    def score_color(score, score_max):
-        """Return color for score based on thresholds. Assumes score and max are numeric."""
-        try:
-            s = float(score)
-            m = float(score_max) if score_max is not None else 10
-            # Normalize to 0-10 scale for thresholds
-            if m != 10:
-                s = (s / m) * 10
-                m = 10
-            # Now s is 0-10
-            if s >= 9:
-                return "#22c55e"  # green-500 excellent
-            if s >= 7:
-                return "#84cc16"  # lime-500 good
-            if s >= 5:
-                return "#f59e0b"  # amber-500 fail
-            return "#ef4444"  # red-500 critical fail
-        except:
-            return None
-
-    def _score_badge(score, score_max, answer_text=None):
-        """Return a colour-coded badge for a numeric score, Yes/No, or text answer."""
-        if score is not None:
-            try:
-                sv = float(score)
-                mv = float(score_max) if score_max is not None else 10
-                color = score_color(score, score_max) or "#6b7280"
-                bg_map = {"#22c55e": ("#d1fae5", "#6ee7b7"), "#84cc16": ("#ecfccb", "#bef264"),
-                          "#f59e0b": ("#fef3c7", "#fcd34d"), "#ef4444": ("#fee2e2", "#fca5a5")}
-                bg, bd = bg_map.get(color, ("#f1f5f9", "#cbd5e1"))
-                label = (f"{int(sv)} / {int(mv)}" if sv == int(sv) and mv == int(mv)
-                         else f"{sv:.1f} / {mv:.1f}")
-                return (f'<span style="display:inline-block;padding:3px 10px;border-radius:4px;'
-                        f'background:{bg};color:{color};border:1px solid {bd};'
-                        f'font-weight:700;font-size:12px;white-space:nowrap">{label}</span>')
-            except Exception:
-                pass
-        ans = str(answer_text or "").strip()
-        if ans.lower() == "yes":
-            return '<span style="background:#d1fae5;color:#065f46;border:1px solid #6ee7b7;border-radius:4px;padding:3px 10px;font-weight:700;font-size:12px">Yes ✓</span>'
-        if ans.lower() == "no":
-            return '<span style="background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:4px;padding:3px 10px;font-weight:700;font-size:12px">No ✗</span>'
-        return f'<span style="font-size:13px;color:#334155">{ans or "—"}</span>'
-
-    category_detail_blocks = ""
-    for row in category_comparison:
-        questions = list(row.get("questions") or [])
-        rows_html_parts = []
-        for q in questions:
-            qnum = int(q.get('question_number') or 0)
-            qtext = q.get('question_text') or '--'
-            avg = q.get('average_score')
-            score_max = q.get('score_max')
-            color = score_color(avg, score_max)
-            avg_cell = _score_badge(avg, score_max) if avg is not None else "—"
-            rows_html_parts.append(
-                f"<tr>"
-                f"<td>Q{qnum}: {qtext}</td>"
-                f"<td>{avg_cell}</td>"
-                f"</tr>"
-            )
-        table_body = "".join(rows_html_parts)
-        category_detail_blocks += (
-            f"<div class='card'><div class='label'>{row.get('category') or '--'} (Selected Scope)</div>"
-            f"<div class='table-wrap'><table><thead><tr><th>Question</th><th>Average</th></tr></thead><tbody>"
-            + table_body
-            + "</tbody></table></div></div>"
-         )
-
-    # Generate horizontal bar visualization for category averages
-    category_bars = ""
-    for row in category_comparison:
-        cat = row.get('category') or '--'
-        avg = float(row.get('selected_average_score') or 0)
-        color = score_color(avg, 10)  # assume 10 as max for normalization
-        width = min(100, max(0, (avg / 10) * 100))
-        category_bars += (
-            f"<div class='bar-row'>"
-            f"<div class='bar-label'>{cat}</div>"
-            f"<div class='bar-track'><div class='bar-fill' style='width:{width}%;background:{color}'></div></div>"
-            f"<div class='bar-value' style='color:{color}'>{format_metric(avg)}</div>"
-            f"</div>"
-        )
-
-    action_rows = "".join(
-        (
-            f"<tr><td>{item.get('visit_date') or '--'}</td><td>{item.get('business_name') or '--'}</td>"
-            f"<td>{item.get('action_required') or '--'}</td><td>{_linked_question_label(item)}</td>"
-            f"<td>{_answer_display_for_action(item)}</td><td>{item.get('question_verbatim') or '--'}</td>"
-            f"<td>{item.get('action_owner') or '--'}</td>"
-            f"<td>{item.get('action_timeframe') or '--'}</td><td>{item.get('action_status') or 'Outstanding'}</td>"
-            f"<td>{item.get('action_support_needed') or '--'}</td><td>{item.get('action_comments') or '--'}</td></tr>"
-        )
-        for item in action_points
-    )
-
-    action_rows_outstanding = "".join(
-        (
-            f"<tr><td>{item.get('visit_date') or '--'}</td><td>{item.get('business_name') or '--'}</td>"
-            f"<td>{item.get('action_required') or '--'}</td><td>{_linked_question_label(item)}</td>"
-            f"<td>{_answer_display_for_action(item)}</td><td>{item.get('question_verbatim') or '--'}</td>"
-            f"<td>{item.get('action_owner') or '--'}</td>"
-            f"<td>{item.get('action_timeframe') or '--'}</td><td>{item.get('action_support_needed') or '--'}</td><td>{item.get('action_comments') or '--'}</td></tr>"
-        )
-        for item in action_points
-        if item.get("action_status") != "Completed"
-    )
-
-    action_rows_completed = "".join(
-        (
-            f"<tr><td>{item.get('visit_date') or '--'}</td><td>{item.get('business_name') or '--'}</td>"
-            f"<td>{item.get('action_required') or '--'}</td><td>{_linked_question_label(item)}</td>"
-            f"<td>{_answer_display_for_action(item)}</td><td>{item.get('question_verbatim') or '--'}</td>"
-            f"<td>{item.get('action_owner') or '--'}</td>"
-            f"<td>{item.get('action_timeframe') or '--'}</td><td>{item.get('action_support_needed') or '--'}</td><td>{item.get('action_comments') or '--'}</td></tr>"
-        )
-        for item in action_points
-        if item.get("action_status") == "Completed"
-    )
-
-    survey_question_rows = list(payload.get("survey_question_details") or [])
-    survey_detail_blocks = ""
-    if report_type == "survey" and survey_question_rows:
-        category_map: dict[str, list[dict]] = {}
-        for item in survey_question_rows:
-            category = str(item.get("category") or "Uncategorized")
-            category_map.setdefault(category, []).append(item)
-
-        rendered = []
-        for category_name in sorted(category_map.keys()):
-            rows = []
-            for row in category_map[category_name]:
-                qnum = int(row.get('question_number') or 0)
-                qtext = row.get('question_text') or '--'
-                score = row.get('score')
-                score_min = row.get('score_min')
-                score_max = row.get('score_max')
-                answer_text = row.get('answer_text') or '--'
-                verbatim = row.get('verbatim') or '--'
-
-                answer_badge = _score_badge(score, score_max, answer_text)
-                rows.append(
-                    f"<tr>"
-                    f"<td style='color:#64748b;font-size:11px;font-weight:600;white-space:nowrap'>Q{qnum}</td>"
-                    f"<td>{qtext}</td>"
-                    f"<td style='text-align:center'>{answer_badge}</td>"
-                    f"<td style='color:#475569'>{verbatim or '—'}</td>"
-                    f"</tr>"
-                )
-            table_body = "".join(rows)
-            rendered.append(
-                f"<div class='card'><div class='label'>{category_name}</div>"
-                f"<div class='table-wrap'><table><thead><tr><th>Question</th><th>Prompt</th><th>Answer (Range)</th><th>Verbatim / Comments</th></tr></thead><tbody>{table_body}</tbody></table></div></div>"
-            )
-        survey_detail_blocks = "".join(rendered)
-
-    nps_obj = comparison.get("nps") or {}
-    csat_obj = comparison.get("csat") or {}
-    selected_analytics = payload.get("analytics_selected", {}) or {}
-    nps_breakdown = selected_analytics.get("nps") or {}
-    csat_breakdown = (selected_analytics.get("customer_satisfaction") or {}).get("score_distribution") or {}
-
-    nps_pie_svg = svg_pie_chart(
-        [nps_breakdown.get("promoters", 0), nps_breakdown.get("passives", 0), nps_breakdown.get("detractors", 0)],
-        ["#22c55e", "#eab308", "#ef4444"],
-    )
-    csat_pie_svg = svg_pie_chart(
-        [
-            csat_breakdown.get("very_satisfied", 0),
-            csat_breakdown.get("satisfied", 0),
-            csat_breakdown.get("neutral", 0),
-            csat_breakdown.get("dissatisfied", 0),
-            csat_breakdown.get("very_dissatisfied", 0),
-        ],
-        ["#22c55e", "#86efac", "#94a3b8", "#f59e0b", "#ef4444"],
-    )
-
-    daily_table = "".join(
-        f"<tr><td>{row['visit_date']}</td><td>{row['visit_count']}</td><td>{row['avg_score'] if row['avg_score'] is not None else '--'}</td></tr>"
-        for row in daily_rows
-    )
-    business_table = "".join(
-        f"<tr><td>{row['business_name']}</td><td>{row['visit_count']}</td><td>{row['avg_score'] if row['avg_score'] is not None else '--'}</td><td>{row['latest_visit_date']}</td></tr>"
-        for row in business_rows
-    )
-    visit_table = "".join(
-        f"<tr><td>{row['visit_date']}</td><td>{row['business_name']}</td><td>{row['status']}</td><td>{row['avg_score'] if row['avg_score'] is not None else '--'}</td></tr>"
-        for row in visit_rows
-    )
-
-    _svg = lambda path: f'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0056A1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{path}</svg>'
-    icon_nps = _svg('<path d="M7 17L17 7"/><path d="M17 7H7"/><path d="M17 7V17"/>') + _svg('<path d="M17 7L7 17"/><path d="M7 17H17"/><path d="M7 17V7"/>')
-    icon_csat = _svg('<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/>')
-    icon_handshake = _svg('<path d="M11 17a1 1 0 0 1-1 1H7a5 5 0 0 1 5-5"/><path d="M13 17a1 1 0 0 0 1 1h3a5 5 0 0 0-5-5"/><path d="M2 14h2a2 2 0 0 0 2-2V8"/><path d="M20 14h-2a2 2 0 0 1-2-2V8"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>')
-    icon_swords = _svg('<path d="m2 2 8 8"/><path d="m22 2-8 8"/><path d="M10 4.5 7.5 2"/><path d="M14 4.5 16.5 2"/><path d="M10 19.5 7.5 22"/><path d="M14 19.5 16.5 22"/><path d="m2 22 8-8"/><path d="m22 22-8-8"/>')
-    icon_target = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0056A1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-3px;margin-right:6px;"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>'
-    icon_globe = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0056A1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-3px;margin-right:6px;"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>'
-    def _load_image_data_uri(filename: str) -> str | None:
-        try:
-            base_dir = Path(__file__).resolve().parents[3]
-            for candidate in [base_dir / "assets" / filename, base_dir / filename]:
-                if candidate.exists():
-                    data = base64.b64encode(candidate.read_bytes()).decode()
-                    return f"data:image/png;base64,{data}"
-        except Exception:
-            pass
-        return None
-
-    _cws_banner_data = _load_image_data_uri("cable and wireless banner.png")
-    _cws_logo_data = _load_image_data_uri("Cable-and-Wireless-Seychelles.png")
-    _svg_logo = '<svg width="44" height="44" viewBox="0 0 44 44" xmlns="http://www.w3.org/2000/svg"><circle cx="22" cy="22" r="20" fill="#0056A1"/><text x="22" y="16" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700" font-family="sans-serif">CW</text><text x="22" y="30" text-anchor="middle" fill="#ffffff" font-size="7" font-weight="500" font-family="sans-serif">SCX</text></svg>'
-    if _cws_banner_data:
-        cw_logo = f'<img src="{_cws_banner_data}" alt="Cable &amp; Wireless" style="height:48px;" />'
-    elif _cws_logo_data:
-        cw_logo = f'<img src="{_cws_logo_data}" alt="Cable &amp; Wireless" style="height:48px;" />'
-    else:
-        cw_logo = _svg_logo
-
-    def _safe(value) -> str:
-        return str(value if value not in (None, "") else "--")
-
-    context_business = selected_visit_info.get("business_name") or (business_rows[0].get("business_name") if len(business_rows) == 1 else "All businesses")
-    context_survey_date = selected_visit_info.get("visit_date") or filters.get("report_date") or filters.get("date_from") or "All dates"
-    if filters.get("date_from") and filters.get("date_to") and filters.get("date_from") != filters.get("date_to") and not selected_visit_info.get("visit_date"):
-        context_survey_date = f"{filters.get('date_from')} to {filters.get('date_to')}"
-    context_team = ", ".join(selected_visit_info.get("team_member_names") or []) or "--"
-    context_account_exec = selected_visit_info.get("account_executive_name") or "--"
-    action_point_count = len(action_points)
-    action_accent = "#dc2626" if action_point_count else "#16a34a"
-    action_bg = "#fef2f2" if action_point_count else "#f0fdf4"
-    report_context_section = (
-        '<div class="report-context">'
-        f'<div class="context-card"><div class="label">Survey Date</div><div class="context-value">{_safe(context_survey_date)}</div></div>'
-        f'<div class="context-card"><div class="label">Survey Business</div><div class="context-value">{_safe(context_business)}</div></div>'
-        f'<div class="context-card"><div class="label">Team Members</div><div class="context-value">{_safe(context_team)}</div></div>'
-        f'<div class="context-card"><div class="label">Account Executive</div><div class="context-value">{_safe(context_account_exec)}</div></div>'
-        f'<div class="context-card important" style="border-color:{action_accent};background:{action_bg};"><div class="label">Action Points</div><div class="context-value" style="color:{action_accent};">{action_point_count}</div></div>'
-        '</div>'
-    )
-
-    summary_section = ""
-    if not is_single_visit:
-        summary_section = (
-            f'<div class="summary">'
-            f'<div class="card"><div class="label">Total Visits</div><div class="value">{summary.get("total_visits", 0)}</div></div>'
-            f'<div class="card"><div class="label">Businesses Covered</div><div class="value">{summary.get("total_businesses", 0)}</div></div>'
-            f'</div>'
-        )
-
-    selected_kpi_values = {
-        "nps": (comparison.get("nps") or {}).get("selected"),
-        "csat": (comparison.get("csat") or {}).get("selected"),
-        "relationship_score": (comparison.get("relationship_score") or {}).get("selected"),
-        "competitor_exposure": (comparison.get("competitor_exposure") or {}).get("selected"),
-    }
-    has_selected_kpis = any(value is not None for value in selected_kpi_values.values())
-    selected_kpi_section = ""
-    if has_selected_kpis:
-        selected_scope_title = "Lifetime KPIs" if report_type == "lifetime" else "Selected Scope KPIs"
-        selected_kpi_section = (
-            f'<h2>{icon_target}{selected_scope_title}</h2>'
-            f'<div class="summary">'
-            f'{render_kpi_card("nps", "NPS", selected_kpi_values["nps"], icon_html=icon_nps)}'
-            f'{render_kpi_card("csat", "CSAT", selected_kpi_values["csat"], suffix="%", icon_html=icon_csat)}'
-            f'{render_kpi_card("relationship_score", "Relationship Score", selected_kpi_values["relationship_score"], icon_html=icon_handshake)}'
-            f'{render_kpi_card("competitor_exposure", "Competitive Exposure", selected_kpi_values["competitor_exposure"], suffix="%", icon_html=icon_swords)}'
-            f'</div>'
-        )
-
-    kpi_explanation_section = ""
-    if has_selected_kpis:
-        kpi_explanation_section = (
-            f'<div class="mini-grid" style="margin-top:12px">'
-            f'<div class="card"><div class="label">How NPS is calculated</div>'
-            f'<p>NPS uses the 0–10 recommendation question. Promoters are scores 9–10, passives are 7–8, and detractors are 0–6. NPS = Promoters% − Detractors%, so the score can range from -100 to +100.</p></div>'
-            f'<div class="card"><div class="label">How CSAT is calculated</div>'
-            f'<p>CSAT uses the overall C&amp;W satisfaction question. Scores of 8, 9, or 10 count as satisfied. CSAT = satisfied responses ÷ all satisfaction responses × 100.</p></div>'
-            f'</div>'
-        )
-
-    overall_kpi_values = {
-        "nps": (comparison.get("nps") or {}).get("overall"),
-        "csat": (comparison.get("csat") or {}).get("overall"),
-        "relationship_score": (comparison.get("relationship_score") or {}).get("overall"),
-        "competitor_exposure": (comparison.get("competitor_exposure") or {}).get("overall"),
-    }
-    has_overall_kpis = any(value is not None for value in overall_kpi_values.values())
-    overall_benchmark_section = ""
-    if include_overall and has_overall_kpis:
-        overall_benchmark_section = (
-            f'<h2>{icon_globe}Overall Benchmark KPIs</h2>'
-            f'<div class="summary">'
-            f'{render_kpi_card("nps", "NPS", overall_kpi_values["nps"], icon_html=icon_nps)}'
-            f'{render_kpi_card("csat", "CSAT", overall_kpi_values["csat"], suffix="%", icon_html=icon_csat)}'
-            f'{render_kpi_card("relationship_score", "Relationship Score", overall_kpi_values["relationship_score"], icon_html=icon_handshake)}'
-            f'{render_kpi_card("competitor_exposure", "Competitive Exposure", overall_kpi_values["competitor_exposure"], suffix="%", icon_html=icon_swords)}'
-            f'</div>'
-        )
-
-    pie_section = ""
-    if not is_single_visit:
-        overall_nps_benchmark = f'<p class="label">Overall NPS Benchmark: {format_metric(nps_obj.get("overall"))}</p>' if include_overall else ""
-        overall_csat_benchmark = f'<p class="label">Overall CSAT Benchmark: {format_metric(csat_obj.get("overall"), "%")}</p>' if include_overall else ""
-        pie_section = (
-            f'<div class="mini-grid" style="margin-top:12px">'
-            f'<div class="card"><div class="label">NPS Distribution</div><div class="pie-wrap">{nps_pie_svg}<div>'
-            f'<p class="label">Promoters: {int(nps_breakdown.get("promoters") or 0)}</p>'
-            f'<p class="label">Passives: {int(nps_breakdown.get("passives") or 0)}</p>'
-            f'<p class="label">Detractors: {int(nps_breakdown.get("detractors") or 0)}</p>'
-            f'<p class="label" style="margin-top:8px">Selected NPS: {format_metric(nps_obj.get("selected"))}</p>'
-            f'{overall_nps_benchmark}'
-            f'</div></div></div>'
-            f'<div class="card"><div class="label">CSAT Distribution</div><div class="pie-wrap">{csat_pie_svg}<div>'
-            f'<p class="label">Very Satisfied (9-10): {int(csat_breakdown.get("very_satisfied") or 0)}</p>'
-            f'<p class="label">Satisfied (8): {int(csat_breakdown.get("satisfied") or 0)}</p>'
-            f'<p class="label">Neutral (5-7): {int(csat_breakdown.get("neutral") or 0)}</p>'
-            f'<p class="label">Dissatisfied: {int(csat_breakdown.get("dissatisfied") or 0)}</p>'
-            f'<p class="label">Very Dissatisfied: {int(csat_breakdown.get("very_dissatisfied") or 0)}</p>'
-            f'<p class="label" style="margin-top:8px">Selected CSAT: {format_metric(csat_obj.get("selected"), "%")}</p>'
-            f'{overall_csat_benchmark}'
-            f'</div></div></div>'
-            f'</div>'
-        )
-
-    if report_type == "action_points":
-        no_outstanding_actions = '<tr><td colspan="10">No outstanding action points.</td></tr>'
-        no_completed_actions = '<tr><td colspan="10">No completed action points.</td></tr>'
-        action_points_section = (
-            f'<h3>Outstanding Action Points</h3><div class="table-wrap"><table>'
-            f'<thead><tr><th>Survey Date</th><th>Business</th><th>Action Point</th><th>Related Question</th><th>Answer</th><th>Verbatim / Comments</th><th>Lead Owner</th><th>Timeline</th><th>Support Needed</th><th>Comments</th></tr></thead>'
-            f'<tbody>{action_rows_outstanding or no_outstanding_actions}</tbody></table></div>'
-            f'<h3>Completed Action Points</h3><div class="table-wrap"><table>'
-            f'<thead><tr><th>Survey Date</th><th>Business</th><th>Action Point</th><th>Related Question</th><th>Answer</th><th>Verbatim / Comments</th><th>Lead Owner</th><th>Timeline</th><th>Support Needed</th><th>Comments</th></tr></thead>'
-            f'<tbody>{action_rows_completed or no_completed_actions}</tbody></table></div>'
-        )
-    else:
-        no_action_points = '<tr><td colspan="11">No action points found for this report scope.</td></tr>'
-        action_points_section = (
-            f'<div class="table-wrap"><table>'
-            f'<thead><tr><th>Survey Date</th><th>Business</th><th>Action Point</th><th>Related Question</th><th>Answer</th><th>Verbatim / Comments</th><th>Lead Owner</th><th>Timeline</th><th>Status</th><th>Support Needed</th><th>Comments</th></tr></thead>'
-            f'<tbody>{action_rows or no_action_points}</tbody></table></div>'
-        )
-
-    visual_highlights_section = ""
-    if not is_single_visit:
-        no_status_data = '<p class="label">No status data</p>'
-        no_business_data = '<p class="label">No business data</p>'
-        visual_highlights_section = (
-            f'<h2>Visual Highlights</h2><div class="viz-grid">'
-            f'<div class="card"><div class="label">Visit Status Distribution</div>{status_bars or no_status_data}'
-            f'<div class="legend"><span><i style="background:#22c55e"></i>Approved</span><span><i style="background:#f59e0b"></i>Pending</span><span><i style="background:#f97316"></i>Needs Changes</span><span><i style="background:#ef4444"></i>Rejected</span><span><i style="background:#94a3b8"></i>Draft</span></div></div>'
-            f'<div class="card"><div class="label">Visits per Business</div>{business_bars or no_business_data}<p class="label" style="margin-top:8px">Bars compare response volume across businesses in this report range.</p></div>'
-            f'</div>'
-        )
-
-    selected_vs_overall_section = ""
-    if include_overall and not is_single_visit:
-        selected_vs_overall_section = (
-            f'<h2>Selected vs Overall Comparison</h2><div class="table-wrap"><table>'
-            f'<thead><tr><th>Metric</th><th>Selected Scope</th><th>Overall Scope</th><th>Interpretation</th></tr></thead>'
-            f'<tbody>'
-            f'<tr><td><strong>NPS</strong><br><span style="font-size:11px;color:#64748b">Net Promoter Score — would customers recommend us?</span></td><td>{format_metric_html("nps", (comparison.get("nps") or {}).get("selected"))}</td><td>{format_metric_html("nps", (comparison.get("nps") or {}).get("overall"))}</td><td>Higher is better. A positive score means more promoters than detractors. Above 50 is excellent.</td></tr>'
-            f'<tr><td><strong>CSAT</strong><br><span style="font-size:11px;color:#64748b">Customer Satisfaction — % scoring 8/10 or higher.</span></td><td>{format_metric_html("csat", (comparison.get("csat") or {}).get("selected"), "%")}</td><td>{format_metric_html("csat", (comparison.get("csat") or {}).get("overall"), "%")}</td><td>Higher is better. Calculated as scores 8, 9, or 10 divided by all satisfaction responses.</td></tr>'
-            f'<tr><td><strong>Relationship Score</strong><br><span style="font-size:11px;color:#64748b">How strong is the business relationship?</span></td><td>{format_metric_html("relationship_score", (comparison.get("relationship_score") or {}).get("selected"))}</td><td>{format_metric_html("relationship_score", (comparison.get("relationship_score") or {}).get("overall"))}</td><td>Higher is better. Composite measure of relationship health (0–100).</td></tr>'
-            f'<tr><td><strong>Competitor Exposure</strong><br><span style="font-size:11px;color:#64748b">Are customers using competitor services?</span></td><td>{format_metric_html("competitor_exposure", (comparison.get("competitor_exposure") or {}).get("selected"), "%")}</td><td>{format_metric_html("competitor_exposure", (comparison.get("competitor_exposure") or {}).get("overall"), "%")}</td><td>Lower is better. High percentage means accounts at risk of switching.</td></tr>'
-            f'</tbody></table></div>'
-        )
-
-    pending_visits_section = ""
-    if report_type == "lifetime" and (payload.get("pending_visits") or []):
-        pending_rows = "".join(
-            f"<tr><td>{v['business_name']}</td><td>{v['visit_date'] or '--'}</td><td>{v['status']}</td></tr>" for v in (payload.get("pending_visits") or [])
-        )
-        no_pending_visits = '<tr><td colspan="3">No pending visits.</td></tr>'
-        pending_visits_section = (
-            f'<h2>Businesses with Pending Visits</h2><div class="table-wrap"><table>'
-            f'<thead><tr><th>Business</th><th>Visit Date</th><th>Status</th></tr></thead>'
-            f'<tbody>{pending_rows or no_pending_visits}</tbody></table></div>'
-        )
-
-    selected_survey_section = ""
-    if report_type == "survey":
-        edited_suffix = f" ({selected_visit_info.get('edited_at')})" if selected_visit_info.get("edited_at") else ""
-        no_survey_details = '<div class="card"><p class="label">No survey response details found.</p></div>'
-        selected_survey_section = (
-            f'<h2>Selected Survey Summary</h2>'
-            f'<div class="summary">'
-            f'<div class="card"><div class="label">Business</div><div class="value">{selected_visit_info.get("business_name") or "--"}</div></div>'
-            f'<div class="card"><div class="label">Visit Date</div><div class="value">{selected_visit_info.get("visit_date") or "--"}</div></div>'
-            f'<div class="card"><div class="label">Account Executive</div><div class="value">{selected_visit_info.get("account_executive_name") or "--"}</div></div>'
-            f'<div class="card"><div class="label">Survey Team</div><div class="value">{", ".join(selected_visit_info.get("team_member_names") or []) or "--"}</div></div>'
-            f'</div>'
-            f'<div class="explain"><p>Representative: {selected_visit_info.get("representative_name") or "--"}</p><p>Edited before review: {selected_visit_info.get("edited_by_name") or "--"}{edited_suffix}</p></div>'
-            f'<h2>Survey Responses and Verbatim / Comments</h2>'
-            f'<div class="viz-grid">{survey_detail_blocks or no_survey_details}</div>'
-        )
-
-    daily_analytics_section = ""
-    business_analytics_section = ""
-    visit_results_section = ""
-    if report_type != "survey":
-        no_daily_data = '<tr><td colspan="3">No data</td></tr>'
-        no_business_analytics = '<tr><td colspan="4">No data</td></tr>'
-        no_visit_results = '<tr><td colspan="4">No data</td></tr>'
-        daily_analytics_section = f'<h2>Daily Analytics</h2><div class="table-wrap"><table><thead><tr><th>Date</th><th>Visits</th><th>Average Score</th></tr></thead><tbody>{daily_table or no_daily_data}</tbody></table></div>'
-        business_analytics_section = f'<h2>Business Analytics</h2><div class="table-wrap"><table><thead><tr><th>Business</th><th>Visits</th><th>Average Score</th><th>Latest Visit</th></tr></thead><tbody>{business_table or no_business_analytics}</tbody></table></div>'
-        visit_results_section = f'<h2>Visit-Level Results</h2><div class="table-wrap"><table><thead><tr><th>Date</th><th>Business</th><th>Status</th><th>Average Score</th></tr></thead><tbody>{visit_table or no_visit_results}</tbody></table></div>'
-
-    return f"""
-<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <title>CWSCX Survey Report</title>
-  <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 24px; color: #0f172a; background:#f8fafc; line-height: 1.5; -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; overflow-x: hidden; }}
-    .page {{ max-width: 1200px; margin: 0 auto; background:#ffffff; border:1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-sizing: border-box; }}
-    h1 {{ font-size: 26px; line-height: 1.2; margin: 0 0 10px; color: #0b1220; letter-spacing: -0.01em; }}
-    h2 {{ font-size: 19px; line-height: 1.3; margin: 30px 0 10px; color: #0f172a; letter-spacing: -0.01em; }}
-    p {{ margin: 4px 0; color: #475569; }}
-    .summary {{ display: grid; grid-template-columns: repeat(4, minmax(140px, 1fr)); gap: 12px; margin-top: 14px; }}
-    .report-context {{ display:grid; grid-template-columns: repeat(5, minmax(145px, 1fr)); gap: 12px; margin: 18px 0 10px; }}
-    .context-card {{ border: 1px solid #dbe4ee; border-left: 5px solid #0056A1; border-radius: 10px; padding: 12px 14px; background:#f8fbff; }}
-    .context-value {{ font-size: 16px; font-weight: 800; color:#0f172a; line-height:1.25; margin-top:4px; }}
-    .card {{ border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px 14px; background: #f9fafb; margin-bottom: 4px; }}
-    .label {{ font-size: 12px; color: #64748b; font-weight: 500; }}
-    .value {{ font-size: 20px; font-weight: 700; color: #0f172a; line-height: 1.2; }}
-    .kpi-pill {{ display:inline-flex; align-items:center; border:1px solid #e2e8f0; border-radius:999px; padding:2px 8px; font-size:11px; font-weight:600; white-space:nowrap; }}
-    table {{ width: 100%; border-collapse: collapse; margin-top: 10px; word-wrap: break-word; }}
-    th, td {{ border: 1px solid #e5e7eb; padding: 10px 12px; font-size: 13px; text-align: left; color: #334155; }}
-    th {{ background: #f1f5f9; font-weight: 600; color: #1e293b; }}
-    td {{ background: #ffffff; }}
-    tr:nth-child(even) td {{ background: #f8fafc; }}
-    .explain {{ border-left: 3px solid #cbd5e1; padding: 10px 14px; margin-top: 8px; background: #f8fafc; border-radius: 0 6px 6px 0; }}
-    .viz-grid {{ display:grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }}
-    .bar-row {{ display:grid; grid-template-columns: 190px 1fr 52px; align-items:center; gap:8px; margin:6px 0; }}
-    .bar-label {{ font-size: 12px; color:#475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-    .bar-track {{ height: 10px; background:#e2e8f0; border-radius: 999px; overflow: hidden; }}
-    .bar-fill {{ height: 100%; border-radius: 999px; transition: width 0.3s ease; }}
-    .bar-value {{ font-size: 12px; font-weight: 600; text-align: right; color:#334155; }}
-    .legend {{ display:flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; font-size:12px; color:#64748b; }}
-    .legend i {{ display:inline-block; width:10px; height:10px; border-radius: 999px; margin-right:6px; vertical-align: middle; }}
-    .pie-wrap {{ display:flex; align-items:center; gap:16px; margin-top:8px; }}
-    .mini-grid {{ display:grid; grid-template-columns: 1fr 1fr; gap:14px; }}
-    .table-wrap {{ overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: 10px; border: 1px solid #e5e7eb; border-radius: 6px; }}
-    .table-wrap table {{ margin-top: 0; border: none; }}
-    .table-wrap th {{ border-top: none; }}
-    .table-wrap th:first-child {{ border-left: none; }}
-    .table-wrap td:first-child {{ border-left: none; }}
-    .table-wrap th:last-child {{ border-right: none; }}
-    .table-wrap td:last-child {{ border-right: none; }}
-    @media (max-width: 900px) {{
-      body {{ margin: 8px; padding: 0; }}
-      .page {{ padding: 16px; border-radius: 10px; }}
-      .summary {{ grid-template-columns: 1fr 1fr; gap: 8px; }}
-      .report-context {{ grid-template-columns: 1fr 1fr; gap: 8px; }}
-      .viz-grid {{ grid-template-columns: 1fr; gap: 10px; }}
-      .mini-grid {{ grid-template-columns: 1fr; gap: 10px; }}
-      h1 {{ font-size: 22px; }}
-      h2 {{ font-size: 17px; margin-top: 24px; }}
-      .value {{ font-size: 18px; }}
-      .bar-row {{ grid-template-columns: 130px 1fr 46px; }}
-      .pie-wrap {{ flex-direction: column; align-items: flex-start; }}
-      th, td {{ font-size: 12px; padding: 8px 10px; }}
-      .table-wrap {{ border-radius: 4px; }}
-    }}
-    @media (max-width: 600px) {{
-      body {{ margin: 4px; }}
-      .page {{ padding: 12px; border-radius: 8px; }}
-      .summary {{ grid-template-columns: 1fr; }}
-      .report-context {{ grid-template-columns: 1fr; }}
-      h1 {{ font-size: 20px; }}
-      h2 {{ font-size: 16px; margin-top: 20px; }}
-      .bar-row {{ grid-template-columns: 100px 1fr 40px; }}
-      th, td {{ font-size: 11px; padding: 6px 8px; }}
-    }}
-  </style>
-</head>
-<body>
-  <div class="page">
-  <div style="display:flex;align-items:center;gap:16px;margin-bottom:16px;border-bottom:3px solid #0056A1;padding-bottom:14px;">
-    {cw_logo}
-    <div>
-      <h1 style="margin:0;">Cable &amp; Wireless — Survey and Analytics Report</h1>
-      <p style="margin:2px 0 0;color:#64748b;font-size:13px;">Generated by: {generated_by}</p>
-    </div>
-  </div>
-  <p>Survey Type: {filters.get('survey_type') or 'B2B'} | Date Scope: {_safe(context_survey_date)} | Business: {_safe(context_business)}</p>
-  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:16px 0;padding:14px 16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">
-    <div style="display:flex;align-items:center;gap:10px"><span style="width:12px;height:12px;border-radius:50%;background:#22c55e;flex-shrink:0;display:inline-block"></span><div><strong style="font-size:12px;color:#14532d">Excellent</strong><div style="font-size:11px;color:#166534">Score at or above 9/10 — outstanding performance.</div></div></div>
-    <div style="display:flex;align-items:center;gap:10px"><span style="width:12px;height:12px;border-radius:50%;background:#84cc16;flex-shrink:0;display:inline-block"></span><div><strong style="font-size:12px;color:#3f6212">Good</strong><div style="font-size:11px;color:#4d7c0f">Score 7–9 — performing well, room to improve.</div></div></div>
-    <div style="display:flex;align-items:center;gap:10px"><span style="width:12px;height:12px;border-radius:50%;background:#f59e0b;flex-shrink:0;display:inline-block"></span><div><strong style="font-size:12px;color:#92400e">Needs Attention</strong><div style="font-size:11px;color:#b45309">Score 5–7 — improvement required.</div></div></div>
-    <div style="display:flex;align-items:center;gap:10px"><span style="width:12px;height:12px;border-radius:50%;background:#ef4444;flex-shrink:0;display:inline-block"></span><div><strong style="font-size:12px;color:#991b1b">Poor</strong><div style="font-size:11px;color:#b91c1c">Score below 5 — urgent action needed.</div></div></div>
-  </div>
-
-  {report_context_section}
-  {summary_section}
-  {selected_kpi_section}
-  {kpi_explanation_section}
-  {overall_benchmark_section}
-  {pie_section}
-
-  <h2>Action Points</h2>
-  {action_points_section}
-
-  <div class="explain">
-    <p>This report helps managers review daily survey execution quality, account coverage, and response health. Use the per-day and per-business tables to identify trends and follow-up priorities.</p>
-  </div>
-
-  {visual_highlights_section}
-  {selected_vs_overall_section}
-  {pending_visits_section}
-
-  <h2>Yes/No Question Comparison</h2>
-  <div class="viz-grid">
-    {yes_no_cards or '<div class="card"><p class="label">No yes/no analytics in current scope.</p></div>'}
-  </div>
-
-   <h2>Category Breakdown</h2>
-   <div class="table-wrap"><table>
-     <thead><tr><th>Category</th><th>Selected Avg</th>{'<th>Overall Avg</th><th>Delta</th>' if include_overall else ''}</tr></thead>
-     <tbody>{category_rows or f'<tr><td colspan="{4 if include_overall else 2}">No category score data</td></tr>'}</tbody>
-   </table></div>
-
-   <h2>Category Score Overview</h2>
-   <div class="card">
-     <div class="label">Selected Scope Averages</div>
-     {category_bars or '<p class="label">No category score data</p>'}
-   </div>
-
-   <h2>Category Question Details (Selected Scope)</h2>
-  <div class="viz-grid">
-    {category_detail_blocks or '<div class="card"><p class="label">No category question details available.</p></div>'}
-  </div>
-
-  {selected_survey_section}
-  {daily_analytics_section}
-  {business_analytics_section}
-  {visit_results_section}
-  <p class="label" style="margin-top:12px;font-size:12px;color:#64748b;">
-    Note: Scoring ranges vary by question. Answers are displayed as "score / max" (e.g., 7 / 10 indicates a score of 7 out of a possible 10). Most questions use a 1-10 scale; NPS questions use 0-10.
-  </p>
-  </div>
-</body>
-</html>
-"""
 
 
 def render_report_pdf(payload: dict[str, Any], generated_by: str) -> bytes:
