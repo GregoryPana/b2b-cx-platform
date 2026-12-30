@@ -41,6 +41,12 @@ Found while building the B2B reports:
 | A11 | B2B | With no approved answers in the period, CSAT, Relationship Score and use of other providers were reported as 0 instead of no data. | Shown as "—" |
 | A12 | B2B | Business and day averages were weighted by the number of answers, including written ones. | Plain average of the ratings |
 
+Found while building the Installation reports:
+
+| ID | Report | Finding | Fix |
+| -- | ------ | ------- | --- |
+| A13 | Installation Single | Asking for an assessment that no longer exists returned the Lifetime report. | Answers "not found" (404) |
+
 ## Findings: layout and copy
 
 | ID | Report | Finding |
@@ -102,8 +108,8 @@ Summary line (open, completed, due within a month), then grouped by business wit
 | Step | Contents | Status |
 | ---- | -------- | ------ |
 | 1 | Shared report building blocks (`backend/app/core/report_layout.py`) taken from the Mystery Shopper report | Built with step 2; Mystery output unchanged |
-| 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Samples accepted by the owner 2026-12-30; PR open |
-| 3 | Installation reports: A4, A8, C1-C5 | Planned |
+| 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Samples accepted by the owner 2026-12-30; Open (#101) |
+| 3 | Installation reports: A4, A8, A13, C1-C5, D1-D2 (`backend/app/api/installation_report.py`) | Samples accepted by the owner 2026-12-30; Open, merge after #101 |
 
 ## Decisions
 
@@ -122,11 +128,17 @@ Agent:
 - A figure is coloured by its printed value, so 5.96, printed as 6.0, is not marked as below 6.
 - The red and amber shading of action timeframes is gone, because it clashed with the colour key. Actions are listed shortest timeframe first.
 - Question wording is printed as stored, including stray punctuation such as "Services?.".
+- Installation keeps its own limits out of 5: 4 and above good, 3 to 3.99 needs attention, below 3 priority. Averages between two whole scores now have a colour.
+- The Installation title follows the dates, not the report type, because the dashboard also offers dates on the Lifetime report.
+- The seven standard installation checks get short names, with the full wording underneath. A check with other wording shows its wording only.
+- Each installation category with a single check does not repeat the check's average.
+- The monthly trend shows the latest 12 months that have assessments, with bars starting at 0.
+- The single assessment has no "About This Report" section. One sentence above the checks covers it and keeps the report to two pages.
 - The dashboard screens still say Healthy and Watch. Only the reports were in scope.
 
 ## Assumptions
 
-- Verified by rendering: A1-A8, B1-B6, C1-C5, D1.
+- Verified by rendering: A1-A8, B1-B6, C1-C5, D1. Verified by test on the previous code: A13.
 - Not verified: how often each case occurs in production data, and rendering in email clients.
 - The page targets are estimates until the layouts are built.
 
@@ -138,4 +150,12 @@ B2B (step 2):
 - Backend suites on disposable PostgreSQL: all pass except `test_checksums_match_files`, the known CRLF failure on Windows checkouts.
 - New tests: 9 payload tests and 21 layout tests fail on the previous code and pass now. Three older tests that pinned the previous layout were updated.
 - PDFs rendered with synthetic data and read page by page. Pages for the same amount of data: Lifetime 9 to 6, Date Range 8 to 5, Single Survey 7 to 6, Action Points 3 to 3. Lifetime and Single Survey are longer than the targets above.
+- Not run: production data, a real backend, email clients.
+
+Installation (step 3):
+
+- New tests: 7 payload tests and 24 layout tests. All fail on the previous code and pass now.
+- Backend suites on disposable PostgreSQL: analytics 882 passed, PDF 8 passed, migrations 10 passed, the rest 172 passed and 1 failed (`test_checksums_match_files`, CRLF only).
+- PDFs rendered with synthetic data (30 installations) and read page by page. Pages: Lifetime 4 to 3, Date Range 4 to 3, Single Assessment 2 to 2. A long list of contractors or long comments will add pages.
+- Failure and fix: the first version ran to 4, 4 and 3 pages, with one check and the closing notes alone on a page, and listed categories alphabetically (Q5 before Q1). Wider labels, side-by-side follow-up lists and question order fixed this.
 - Not run: production data, a real backend, email clients.
