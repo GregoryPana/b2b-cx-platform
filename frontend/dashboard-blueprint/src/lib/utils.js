@@ -9,25 +9,25 @@ const TRAFFIC_LIGHT_CLASSES = {
   good: {
     card: "border-emerald-200 bg-emerald-50/70 dark:border-emerald-900/80 dark:bg-emerald-950/20",
     value: "text-emerald-700 dark:text-emerald-300",
-    badge: "border border-emerald-200 bg-emerald-100 text-emerald-800 dark:border-emerald-900/80 dark:bg-emerald-950/40 dark:text-emerald-200",
+    badge: "shrink-0 whitespace-nowrap border border-emerald-200 bg-emerald-100 text-emerald-800 dark:border-emerald-900/80 dark:bg-emerald-950/40 dark:text-emerald-200",
     accent: "bg-emerald-500",
   },
   warning: {
     card: "border-amber-200 bg-amber-50/80 dark:border-amber-900/80 dark:bg-amber-950/20",
     value: "text-amber-700 dark:text-amber-300",
-    badge: "border border-amber-200 bg-amber-100 text-amber-900 dark:border-amber-900/80 dark:bg-amber-950/40 dark:text-amber-200",
+    badge: "shrink-0 whitespace-nowrap border border-amber-200 bg-amber-100 text-amber-900 dark:border-amber-900/80 dark:bg-amber-950/40 dark:text-amber-200",
     accent: "bg-amber-500",
   },
   bad: {
     card: "border-rose-200 bg-rose-50/80 dark:border-rose-900/80 dark:bg-rose-950/20",
     value: "text-rose-700 dark:text-rose-300",
-    badge: "border border-rose-200 bg-rose-100 text-rose-900 dark:border-rose-900/80 dark:bg-rose-950/40 dark:text-rose-200",
+    badge: "shrink-0 whitespace-nowrap border border-rose-200 bg-rose-100 text-rose-900 dark:border-rose-900/80 dark:bg-rose-950/40 dark:text-rose-200",
     accent: "bg-rose-500",
   },
   neutral: {
     card: "",
     value: "",
-    badge: "border border-border bg-muted text-muted-foreground",
+    badge: "shrink-0 whitespace-nowrap border border-border bg-muted text-muted-foreground",
     accent: "bg-muted-foreground",
   },
 };
@@ -41,6 +41,14 @@ export const MYSTERY_METRIC_THRESHOLDS = {
   mystery_quality: { good: 4, warning: 3 }, // 1-5
 };
 
+// Same words as the reports (backend/app/core/report_layout.py LEVEL_LABELS).
+const TONE_LABELS = {
+  good: "Good",
+  warning: "Needs attention",
+  bad: "Priority area",
+  neutral: "No data",
+};
+
 function toFiniteNumber(value) {
   if (value == null || value === "") return null;
   const numeric = Number(String(value).replace(/%/g, "").trim());
@@ -52,48 +60,39 @@ export function getTrafficLightMetric(metric, value) {
   if (!metric || numericValue == null) {
     return {
       tone: "neutral",
-      label: "No data",
+      label: TONE_LABELS.neutral,
       numericValue,
       ...TRAFFIC_LIGHT_CLASSES.neutral,
     };
   }
 
   let tone = "neutral";
-  let label = "No data";
+  let label;
 
   if (MYSTERY_METRIC_THRESHOLDS[metric]) {
     const { good, warning } = MYSTERY_METRIC_THRESHOLDS[metric];
     if (numericValue >= good) {
       tone = "good";
-      label = "Healthy";
     } else if (numericValue >= warning) {
       tone = "warning";
-      label = "Watch";
     } else {
       tone = "bad";
-      label = "Needs attention";
     }
   } else if (metric === "b2b_nps") {
     if (numericValue >= 50) {
       tone = "good";
-      label = "Healthy";
     } else if (numericValue >= 0) {
       tone = "warning";
-      label = "Watch";
     } else {
       tone = "bad";
-      label = "Needs attention";
     }
   } else if (metric === "b2b_csat" || metric === "b2b_relationship") {
     if (numericValue >= 80) {
       tone = "good";
-      label = "Healthy";
     } else if (numericValue >= 60) {
       tone = "warning";
-      label = "Watch";
     } else {
       tone = "bad";
-      label = "Needs attention";
     }
   } else if (metric === "b2b_competitive_exposure") {
     if (numericValue <= 20) {
@@ -109,19 +108,16 @@ export function getTrafficLightMetric(metric, value) {
   } else if (metric === "installation_average") {
     if (numericValue >= 4) {
       tone = "good";
-      label = "Pass";
     } else if (numericValue >= 3) {
       tone = "warning";
-      label = "Watch";
     } else {
       tone = "bad";
-      label = "Fail";
     }
   }
 
   return {
     tone,
-    label,
+    label: label ?? TONE_LABELS[tone],
     numericValue,
     ...TRAFFIC_LIGHT_CLASSES[tone],
   };

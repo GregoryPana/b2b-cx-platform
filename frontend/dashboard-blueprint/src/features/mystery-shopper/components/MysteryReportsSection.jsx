@@ -193,7 +193,7 @@ export default function MysteryReportsSection({
                     );
                   })}
                 </div>
-                <p className="text-xs text-muted-foreground">Green means the score is good, yellow needs attention, red is a concern. Use Download PDF for a print-ready version.</p>
+                <p className="text-xs text-muted-foreground">Green means Good, amber means Needs attention and red means Priority area, the same as in the report. Use Download PDF for a print-ready version.</p>
                 {reportPreviewHtml ? (
                   <iframe title="Report Preview" sandbox="" srcDoc={reportPreviewHtml} className="h-[720px] w-full rounded-md border bg-white" />
                 ) : null}

@@ -6,6 +6,7 @@ import { Input } from "../ui/input";
 import { Select } from "../ui/select";
 import Field from "../shared/Field";
 import DateRangeFilter from "../shared/DateRangeFilter";
+import { getTrafficLightMetric } from "../../lib/utils";
 import InstallationSurveysDataTable from "./InstallationSurveysDataTable";
 
 function InstallationScoreBadge({ score }) {
@@ -16,7 +17,7 @@ function InstallationScoreBadge({ score }) {
   else if (n >= 3) className += " border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300";
   else if (n >= 2) className += " border-red-200 dark:border-red-500/30 bg-red-100 dark:bg-red-500/15 text-red-800 dark:text-red-300";
   else className += " border-red-400 dark:border-red-400/60 bg-red-200 dark:bg-red-500/25 text-red-900 dark:text-red-200";
-  const label = n >= 4 ? "Excellent" : n >= 3 ? "Satisfactory" : n >= 2 ? "Rework" : "Critical";
+  const { label } = getTrafficLightMetric("installation_average", n);
   return <span className={className}>{n.toFixed(2)} / 5: {label}</span>;
 }
 

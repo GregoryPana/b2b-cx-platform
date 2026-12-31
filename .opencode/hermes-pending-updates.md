@@ -1,5 +1,12 @@
 # Hermes Pending Updates
 
+## 2026-12-31 - Dashboard rating words match the reports
+- branch/commit: feature/dashboard-rating-wording, from main after #103 (merged); Open, awaiting owner merge; not deployed.
+- change: dashboard labels read Good, Needs attention and Priority area instead of Healthy, Watch, Needs attention, Pass and Fail. Limits and colours unchanged.
+- files: frontend/dashboard-blueprint (src/lib/utils.js, InstallationSurveyExplorer.jsx, MysteryReportsSection.jsx, tests), docs/design/DESIGN_SYSTEM.md, docs/audits/report-readability-2026-12.md.
+- behaviour/data changes: none in data or API. "Needs attention" now means amber; it used to mean red.
+- verification: see the audit doc, step 4. Not checked against a real backend.
+
 ## 2026-12-30 - Production deploy: report redesign (#99-#102)
 - deployed: production (internal), run 52730169678, source 71ac1431e17ead08c4df2d0391a17a5a2cdf3f04, on the owner's instruction after the owner checked the reports on staging.
 - release: the staging-validated ZIP, not rebuilt; export run 52730023501, sha256 754355010f56f106455257471ae6a4acf7fdb32716d92d811f8581d29b7fb250.
