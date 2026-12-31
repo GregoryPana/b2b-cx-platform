@@ -1,14 +1,26 @@
 # Hermes Pending Updates
 
+## 2026-12-30 - Production deploy: report redesign (#99-#102)
+- deployed: production (internal), run 52730169678, source 71ac1431e17ead08c4df2d0391a17a5a2cdf3f04, on the owner's instruction after the owner checked the reports on staging.
+- release: the staging-validated ZIP, not rebuilt; export run 52730023501, sha256 754355010f56f106455257471ae6a4acf7fdb32716d92d811f8581d29b7fb250.
+- verification: provenance and digest checks, backend and database health, nginx test passed; no rollback. NOT verified: report exports and emails in production.
+- not included: the DMZ Mystery Shopper instance.
+
+## 2026-12-30 - Staging deploy: report redesign (#99-#102)
+- deployed: staging, run 52728986801, source 71ac1431e17ead08c4df2d0391a17a5a2cdf3f04, on the owner's instruction. Previous release was 9216c1e.
+- contents: report changes from #99 to #102 and docs (#98); no migrations, no deploy script changes.
+- verification: workflow tests and builds passed; health, route and asset checks passed; no rollback. NOT verified: report exports with staging data, report emails.
+- result: the owner checked the reports on staging (2026-12-30) and approved production; see the entry above.
+
 ## 2026-12-29 - Installation report redesign
-- branch/commit: feature/installation-report-redesign, on top of feature/b2b-report-redesign (#101), merge after it; samples accepted by the owner 2026-12-30; PR open, awaiting owner merge; not deployed.
+- branch/commit: feature/installation-report-redesign, samples accepted by the owner 2026-12-30; Merged (#102); deployed to production 2026-12-30.
 - change: Installation Lifetime, Date Range and Single Assessment reports rebuilt to the Mystery Shopper report standard; the title and dates now match the period; work order, comparison with all installations, low checks and a monthly chart added.
 - files: backend/app/api/installation_report.py (new), installation_surveys.py (payload; renderer moved out), tests, docs/audits/report-readability-2026-12.md.
 - behaviour/data changes: export JSON gains `all_time`, `summary.good_surveys`, `summary.low_surveys` and `category` on `question_averages`, nothing renamed or removed; an unknown survey returns 404 instead of the lifetime report.
 - verification: backend suites pass except the CRLF-only failure; 31 new tests fail on the previous code; PDFs reviewed with synthetic data. Not run against a real backend or email client.
 
 ## 2026-12-29 - B2B report redesign
-- branch/commit: feature/b2b-report-redesign, built on #100 (merged); samples accepted by the owner 2026-12-30; Open (#101), awaiting owner merge; not deployed.
+- branch/commit: feature/b2b-report-redesign, built on #100 (merged); samples accepted by the owner 2026-12-30; Merged (#101); deployed to production 2026-12-30.
 - change: B2B Lifetime, Date Range, Single Visit and Action Points reports rebuilt to the Mystery Shopper report standard; wrong figures corrected (list in the audit doc, A1-A12).
 - files: backend/app/core/report_layout.py (new, shared), backend/app/api/b2b_report.py (new), visits_dashboard.py (payload; renderer moved out), mystery_shopper.py (uses shared layout, output identical), tests, docs/audits/report-readability-2026-12.md.
 - behaviour/data changes: business and day averages use Approved ratings only; ratings below 6 are now priority and 7 needs attention; export JSON gains fields, nothing renamed or removed; empty scores are null instead of 0; `yes_no_comparison` lists every Yes/No question; an unknown action status returns 400.
