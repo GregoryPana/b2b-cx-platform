@@ -52,9 +52,18 @@ const filters = Object.fromEntries(['customer_name', 'inspector_name', 'work_ord
 test('assessment details distinguish a missing question score from measured zero', async () => {
   const html = await render('InstallationSurveyExplorer', { filters, surveys: [], selectedSurvey: { responses: [{ question_number: 1, score: null }, { question_number: 2, score: 0 }] } });
   assert.match(html, /No score recorded/);
-  assert.match(html, /0\.00 \/ 5: Critical/);
+  assert.match(html, /0\.00 \/ 5: Priority area/);
   assert.match(html, /2 saved responses/);
   assert.doesNotMatch(html, /2 scored responses/);
+});
+test('assessment scores use the report wording', async () => {
+  const responses = [4, 3, 2, 1].map((score, i) => ({ question_number: i + 1, score }));
+  const html = await render('InstallationSurveyExplorer', { filters, surveys: [], selectedSurvey: { responses } });
+  assert.match(html, /4\.00 \/ 5: Good/);
+  assert.match(html, /3\.00 \/ 5: Needs attention/);
+  assert.match(html, /2\.00 \/ 5: Priority area/);
+  assert.match(html, /1\.00 \/ 5: Priority area/);
+  assert.doesNotMatch(html, /Excellent|Satisfactory|Rework|Critical/);
 });
 test('assessment table preserves absent and real zero scores separately', async () => {
   const html = await render('InstallationSurveysDataTable', { data: [{ survey_id: 'a', overall_score: null }, { survey_id: 'b', overall_score: 0 }] });

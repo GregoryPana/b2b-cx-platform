@@ -110,6 +110,7 @@ Summary line (open, completed, due within a month), then grouped by business wit
 | 1 | Shared report building blocks (`backend/app/core/report_layout.py`) taken from the Mystery Shopper report | Built with step 2; Mystery output unchanged |
 | 2 | B2B reports: A1-A3, A5-A12, B1-B8 (`backend/app/api/b2b_report.py`) | Samples accepted by the owner 2026-12-30; Merged (#101); Deployed 2026-12-30: staging 52728986801, production 52730169678 |
 | 3 | Installation reports: A4, A8, A13, C1-C5, D1-D2 (`backend/app/api/installation_report.py`) | Samples accepted by the owner 2026-12-30; Merged (#102); Deployed 2026-12-30: staging 52728986801, production 52730169678 |
+| 4 | Dashboard labels use the report wording (`frontend/dashboard-blueprint/src/lib/utils.js`) | Requested by the owner 2026-12-31; Open |
 
 ## Decisions
 
@@ -134,7 +135,11 @@ Agent:
 - Each installation category with a single check does not repeat the check's average.
 - The monthly trend shows the latest 12 months that have assessments, with bars starting at 0.
 - The single assessment has no "About This Report" section. One sentence above the checks covers it and keeps the report to two pages.
-- The dashboard screens still say Healthy and Watch. Only the reports were in scope.
+- Dashboard wording (step 4, requested by the owner 2026-12-31): green is Good, amber is Needs attention, red is Priority area. Before, red was labelled Needs attention, so the same words now mean amber. Limits and colours did not change.
+- Competitive Exposure keeps Low, Moderate and High exposure, because those words describe the figure and say that high is bad.
+- Installation answers in the assessment detail use the same three words instead of Excellent, Satisfactory, Rework and Critical. A score of 1 keeps its darker red.
+- The installation handling bands (Pass - Excellent to Critical Fail) stay on the analytics page and the inspector form. They say what to do after an inspection.
+- `backend/app/core/traffic_light.py` still holds the old words. They are not shown anywhere; only its tone is used.
 
 ## Assumptions
 
@@ -143,6 +148,14 @@ Agent:
 - The page targets are estimates until the layouts are built.
 
 ## Verification
+
+Dashboard wording (step 4):
+
+- A new test reads the words from `report_layout.py`, so the dashboard and reports cannot drift apart unnoticed.
+- Local frontend tests with LF line endings: survey 124, installation 27 and mystery 51 pass; dashboard 61 of 63. The two failing files (`InfoHint.test.mjs`, `mysteryStates.test.mjs`) stop with an esbuild load error on Windows and also failed before this change.
+- Failure and lesson: a new worktree with CRLF line endings added 7 false test failures. Convert to LF, as in CI, before comparing. With LF, five of the seven known Windows failures disappear too.
+- Dashboard build passes. Rendered with sample data at 1280 and 375 px and in dark mode: no console errors or sideways scrolling. "Needs attention" wrapped inside its badge in the four-column layout; badges now stay on one line.
+- Not run: the full dashboard against a real backend, and backend suites (no backend change).
 
 B2B (step 2):
 

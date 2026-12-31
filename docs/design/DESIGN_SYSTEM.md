@@ -289,6 +289,7 @@ Rules:
 - Semantic fills for chips/badges/banners use the translucent pattern: `border-{color}/40 bg-{color}/15 text-{color}` (light mode may deepen text: e.g. `text-emerald-700`), so color never overwhelms the layout.
 - Never convey state by color alone — pair with a label, value, or icon.
 - Score bands (customer-experience convention used across CWS platforms; reuse when the domain has 1–5 scores): `>= 4` Pass–Excellent (success) · `3–3.99` Pass–Needs Improvement (warning) · `2–2.99` Fail–Rework Required (destructive) · `< 2` Critical Fail (destructive, bold). NPS convention: Promoters 9–10 green, Passives 7–8 amber, Detractors 0–6 red.
+- Rating words on dashboard cards and in reports: Good (green), Needs attention (amber), Priority area (red). Source: `LEVEL_LABELS` in `backend/app/core/report_layout.py`; a dashboard test keeps the two in step. The installation bands above are for handling an inspection result, not for rating cards.
 
 ## 3.5 Typography
 
